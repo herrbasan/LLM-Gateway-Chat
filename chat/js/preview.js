@@ -505,6 +505,15 @@ async function show(args, opts = {}) {
         throw new Error(`preview.show: content exceeds ${MAX_CONTENT_BYTES} byte cap (${content.length} bytes). Excerpt it and pass content, or show a smaller file.`);
     }
 
+    // #72: a sandboxed preview frame is an opaque origin and cannot send
+    // credentials — a src-navigated frame loads the document but its /storage
+    // media 401s (measured 2026-11-29). Same-origin storage documents get their
+    // media embedded as data: urls by the parent before rendering; absolute
+    // non-app urls keep native src navigation (htmlFrameSpec).
+    if (kind === 'html' && itemUrl && itemUrl.startsWith('/') && content) {
+        content = await rewriteHtmlMedia(content, docBase);
+    }
+
     const contentChanged = recordItem(s, { id, title, language, kind, content, source, url: itemUrl, mime, docx, base: docBase });
 
     // Select this item (brings to front)
@@ -785,6 +794,169 @@ async function _fetchUrlBytes(url) {
     } finally {
         clearTimeout(timer);
     }
+}
+
+// -------------------------------------------- #72: media embedding for HTML
+
+// Media resource cap: one embedded image; the total budget bounds the whole
+// document. Over budget → remaining refs stay as written (broken image icon,
+// never a silent truncation of the document itself).
+const HTML_MEDIA_MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
+const HTML_MEDIA_TOTAL_BUDGET_BYTES = 16 * 1024 * 1024;
+const HTML_MEDIA_MAX_RESOURCES = 32;
+
+const MEDIA_EXT_MIME = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+    webp: 'image/webp', svg: 'image/svg+xml', avif: 'image/avif', ico: 'image/x-icon'
+};
+
+function _mediaMimeFromExt(path) {
+    const m = /\.([a-z0-9]+)(?:[?#]|$)/i.exec(path);
+    return m ? (MEDIA_EXT_MIME[m[1].toLowerCase()] || null) : null;
+}
+
+/**
+ * Browser-side credentialed fetch of one same-origin storage resource — the
+ * exact request the sandboxed frame cannot make for itself (#72: opaque
+ * origins send no cookies, so /storage media 401s inside the frame).
+ */
+async function _fetchStorageResource(path) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    try {
+        const res = await fetch(path, { credentials: 'include', signal: controller.signal });
+        if (!res.ok) throw new Error(`resource fetch failed (${res.status}) for ${path}`);
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        return { bytes, mime: res.headers.get('content-type') || _mediaMimeFromExt(path) || 'application/octet-stream' };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function _bytesToDataUrl(bytes, mime) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return `data:${mime};base64,${btoa(binary)}`;
+}
+
+/** Only authed-storage resources are embeddable; everything else stays as written. */
+function _storageResourcePath(ref, baseUrl) {
+    try {
+        const u = new URL(ref, baseUrl);
+        if (!u.pathname.startsWith('/storage/')) return null;
+        return u.pathname + u.search;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Embed same-origin storage media into fetched HTML as data: urls (#72).
+ *
+ * A sandboxed (opaque-origin) preview frame cannot authenticate to the
+ * /storage proxy — so the PARENT, which holds the session cookie, fetches
+ * every media reference and inlines it. Document-relative (`../images/a.png`)
+ * and root-relative (`/storage/...`) refs both resolve against `baseUrl` and
+ * are covered; external hosts stay as written (a `src`-navigated frame on an
+ * unauthenticated host resolves those natively). Every failure — non-ok,
+ * oversized, budget spent, unresolvable — leaves that reference untouched, so
+ * degradation is a visible broken icon, never a corrupted document.
+ *
+ * Rewriting is strictly MEDIA-scoped: img/source src + srcset, stylesheet
+ * link hrefs, and CSS url() in <style> blocks and style attributes. Anchor
+ * hrefs are navigation, not media, and are never touched. String-level
+ * rewriting on purpose: DOMParser is browser-only, and this must be
+ * unit-testable in Node against the real fixture shapes.
+ *
+ * @param {string} html        fetched document text
+ * @param {string} baseUrl     absolute document url (relative refs resolve against it)
+ * @param {{fetchImpl?: Function, budgetBytes?: number, maxResourceBytes?: number, maxResources?: number}} [opts]
+ * @returns {Promise<string>}  html with embeddable media inlined
+ */
+export async function rewriteHtmlMedia(html, baseUrl, opts = {}) {
+    const fetchImpl = opts.fetchImpl || _fetchStorageResource;
+    const budgetBytes = opts.budgetBytes ?? HTML_MEDIA_TOTAL_BUDGET_BYTES;
+    const maxResourceBytes = opts.maxResourceBytes ?? HTML_MEDIA_MAX_RESOURCE_BYTES;
+    const maxResources = opts.maxResources ?? HTML_MEDIA_MAX_RESOURCES;
+    if (typeof html !== 'string' || !html) return html;
+
+    // Phase 1 — collect unique embeddable paths from media positions only.
+    const refs = new Set();
+    const collect = ref => {
+        const path = _storageResourcePath(ref, baseUrl);
+        if (path) refs.add(path);
+    };
+    for (const tag of html.match(/<(?:img|source)\b[^>]*>/gi) || []) {
+        for (const attr of tag.match(/\b(?:src|srcset)\s*=\s*(["'])([^"']+)\1/gi) || []) {
+            const value = attr.replace(/^\b(?:src|srcset)\s*=\s*(["'])/i, '').replace(/["']$/, '');
+            for (const candidate of value.split(',')) {
+                const ref = candidate.trim().split(/\s+/)[0];
+                if (ref) collect(ref);
+            }
+        }
+    }
+    for (const tag of html.match(/<link\b[^>]*>/gi) || []) {
+        if (!/\brel\s*=\s*["']?[^"']*stylesheet/i.test(tag)) continue;
+        const hrefAttr = tag.match(/\bhref\s*=\s*(["'])([^"']+)\1/i);
+        if (hrefAttr) collect(hrefAttr[2]);
+    }
+    for (const css of html.match(/<style\b[^>]*>([\s\S]*?)<\/style>/gi) || []) {
+        for (const u of css.match(/url\(\s*(["']?)([^"')\s>]+)\1\s*\)/gi) || []) {
+            const inner = u.replace(/^url\(\s*(["']?)|[\s)]+$/g, '').replace(/["']$/, '');
+            if (inner) collect(inner);
+        }
+    }
+    for (const attr of html.match(/\bstyle\s*=\s*(["'])([^"']+)\1/gi) || []) {
+        for (const u of attr.match(/url\(\s*(["']?)([^"')\s>]+)\1\s*\)/gi) || []) {
+            const inner = u.replace(/^url\(\s*(["']?)|[\s)]+$/g, '').replace(/["']$/, '');
+            if (inner) collect(inner);
+        }
+    }
+    if (refs.size === 0) return html;
+
+    // Phase 2 — fetch the embeddable ones within the caps.
+    const embeds = new Map(); // resolved path -> data url
+    let spent = 0;
+    let fetched = 0;
+    for (const path of refs) {
+        if (fetched >= maxResources || spent >= budgetBytes) break;
+        fetched += 1;
+        try {
+            const { bytes, mime } = await fetchImpl(path);
+            if (bytes.byteLength > maxResourceBytes || spent + bytes.byteLength > budgetBytes) continue;
+            embeds.set(path, _bytesToDataUrl(bytes, mime));
+            spent += bytes.byteLength;
+        } catch {
+            // leave the reference as written — visible degradation, no crash
+        }
+    }
+    if (embeds.size === 0) return html;
+
+    // Phase 3 — replace embeddable refs at their media positions only.
+    const mapRef = ref => {
+        const path = _storageResourcePath(ref, baseUrl);
+        return (path && embeds.get(path)) || ref;
+    };
+    const mapSrcset = value => value.split(',').map(c => {
+        const trimmed = c.trim();
+        if (!trimmed) return c;
+        const parts = trimmed.split(/\s+/);
+        parts[0] = mapRef(parts[0]);
+        return parts.join(' ');
+    }).join(', ');
+    return html
+        .replace(/<(?:img|source)\b[^>]*>/gi, tag => tag
+            .replace(/(\bsrc\s*=\s*)(["'])([^"']+)\2/gi, (all, pre, q, ref) => `${pre}${q}${mapRef(ref)}${q}`)
+            .replace(/(\bsrcset\s*=\s*)(["'])([^"']+)\2/gi, (all, pre, q, value) => `${pre}${q}${mapSrcset(value)}${q}`))
+        .replace(/<link\b[^>]*>/gi, tag => {
+            if (!/\brel\s*=\s*["']?[^"']*stylesheet/i.test(tag)) return tag;
+            return tag.replace(/(\bhref\s*=\s*)(["'])([^"']+)\2/i, (all, pre, q, ref) => `${pre}${q}${mapRef(ref)}${q}`);
+        })
+        .replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (all, open, css, close) =>
+            open + css.replace(/url\(\s*(["']?)([^"')\s>]+)\1\s*\)/gi, (all, q, ref) => `url(${q}${mapRef(ref)}${q})`) + close)
+        .replace(/(\bstyle\s*=\s*)(["'])([^"']+)\2/gi, (all, pre, q, css) => `${pre}${q}${css.replace(/url\(\s*(["']?)([^"')\s>]+)\1\s*\)/gi, (all2, q2, ref) => `url(${q2}${mapRef(ref)}${q2})`)}${q}`);
 }
 
 /**
@@ -1269,13 +1441,35 @@ function renderMediaVideo(item) {
  * HTML in an opaque-origin frame: scripts may run, but the document cannot
  * reach this origin, forms, popups, modals or the top-level frame.
  */
+/**
+ * The sandboxed-HTML frame target (#72). The split that actually renders:
+ *
+ * - Absolute, non-app urls are unauthenticated hosts: `src` navigates to the
+ *   real document, so relative media resolve natively against its location.
+ * - Everything else (same-origin `/storage/...` documents and generated
+ *   content) renders `srcdoc`. A sandboxed frame is an opaque origin, and an
+ *   opaque origin cannot send credentials — measured 2026-11-29 (#72): a
+ *   `src`-navigated frame loads the document but its `/storage` media 401s,
+ *   because cookie-auth does not follow into the sandbox. Same-origin
+ *   documents therefore get their media embedded as `data:` urls by
+ *   rewriteHtmlMedia BEFORE rendering; generated content has no base and no
+ *   rewrite. No mode ever adds `allow-same-origin`.
+ */
+export function htmlFrameSpec(item) {
+    if (item.url && !item.url.startsWith('/')) {
+        return { attr: 'src', value: item.url, sandbox: 'allow-scripts' };
+    }
+    return { attr: 'srcdoc', value: item.content, sandbox: 'allow-scripts' };
+}
+
 function renderHtmlDocument(item) {
     content.classList.add('html-mode');
     const frame = document.createElement('iframe');
     frame.className = 'preview-html-frame';
     frame.title = item.title || 'HTML preview';
-    frame.setAttribute('sandbox', 'allow-scripts');
-    frame.srcdoc = item.content;
+    const spec = htmlFrameSpec(item);
+    frame.setAttribute('sandbox', spec.sandbox);
+    frame[spec.attr] = spec.value;
     content.replaceChildren(frame);
     renderMarksBar(item);
 }
