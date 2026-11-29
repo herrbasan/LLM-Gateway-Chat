@@ -113,6 +113,41 @@ function resolveImageUrl(url, publicOrigin) {
 }
 
 const EXT_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml' };
+const INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
+const IMAGE_MIME_TYPES = new Set(Object.values(EXT_MIME));
+
+function normalizedMime(value) {
+    return typeof value === 'string' ? value.split(';', 1)[0].trim().toLowerCase() : '';
+}
+
+function isSupportedImageMime(value) {
+    return IMAGE_MIME_TYPES.has(normalizedMime(value));
+}
+
+function isSupportedImageExtension(value) {
+    return typeof value === 'string' && Object.prototype.hasOwnProperty.call(EXT_MIME, value.toLowerCase());
+}
+
+function inspectImageDataUrl(value) {
+    if (typeof value !== 'string' || !value.startsWith('data:')) return null;
+    const comma = value.indexOf(',');
+    if (comma === -1) return null;
+    const header = value.slice(5, comma);
+    const mime = normalizedMime(header);
+    if (!IMAGE_MIME_TYPES.has(mime)) return { supported: false, bytes: 0 };
+    const base64 = /;base64$/i.test(header);
+    const payloadLength = value.length - comma - 1;
+    let padding = 0;
+    if (base64 && value.endsWith('==')) padding = 2;
+    else if (base64 && value.endsWith('=')) padding = 1;
+    const bytes = base64 ? Math.floor(payloadLength * 3 / 4) - padding : payloadLength;
+    return { supported: true, bytes };
+}
+
+function supportedImageDataUrl(value) {
+    const info = inspectImageDataUrl(value);
+    return info?.supported === true && info.bytes <= INLINE_IMAGE_MAX_BYTES ? value : null;
+}
 
 // Parse a compact _file nURI ("images:43ba3326.jpg") → { bucket, id, ext }.
 function parseFileRef(_file) {
@@ -144,23 +179,26 @@ function parseBucketPath(url) {
 // answers blind. Reading internally skips HTTP entirely.
 function bucketDataUrl(bucket, id, ext, mime, readImageBytes) {
     if (typeof readImageBytes !== 'function') return null;
+    const type = normalizedMime(mime) || EXT_MIME[ext] || '';
+    if (!IMAGE_MIME_TYPES.has(type)) return null;
     try {
         const buffer = readImageBytes(bucket, id, ext);
-        if (!buffer) return null;
-        const type = mime || EXT_MIME[ext] || 'application/octet-stream';
+        if (!buffer || buffer.byteLength > INLINE_IMAGE_MAX_BYTES) return null;
         return `data:${type};base64,${Buffer.from(buffer).toString('base64')}`;
     } catch (e) {
-        return null; // unreadable file — caller falls back to the URL it had
+        return null; // unreadable or unsupported bytes never become model images
     }
 }
 
 // Resolve an attachment to a gateway-safe image source. Bucket-backed images are
 // read INTERNALLY (readImageBytes) and inlined as base64 data URLs.
 function resolveImageDataUrl(att, readImageBytes) {
-    if (att?.dataUrl && att.dataUrl.startsWith('data:')) return att.dataUrl;
+    if (att?.dataUrl && att.dataUrl.startsWith('data:')) return supportedImageDataUrl(att.dataUrl);
+    const declaredMime = normalizedMime(att?.type);
+    if (declaredMime && !IMAGE_MIME_TYPES.has(declaredMime)) return null;
     const ref = parseFileRef(att?._file);
     if (ref) {
-        const inlined = bucketDataUrl(ref.bucket, ref.id, ref.ext, att.type, readImageBytes);
+        const inlined = bucketDataUrl(ref.bucket, ref.id, ref.ext, declaredMime, readImageBytes);
         if (inlined) return inlined;
     }
     if (att?.url && /^https?:\/\//.test(att.url)) return att.url;
@@ -173,12 +211,14 @@ function resolveImageDataUrl(att, readImageBytes) {
 // gateway's to fetch, under its own SSRF policy.
 function resolveToolImage(url, publicOrigin, readImageBytes) {
     if (!url || typeof url !== 'string') return null;
-    if (url.startsWith('data:')) return url;
+    if (url.startsWith('data:')) return supportedImageDataUrl(url);
     const ref = parseBucketPath(url);
     if (ref) {
         const inlined = bucketDataUrl(ref.bucket, ref.id, ref.ext, null, readImageBytes);
         if (inlined) return inlined;
+        return null;
     }
+    if (/\.pdf(?:$|[?#])/i.test(url)) return null;
     return resolveImageUrl(url, publicOrigin);
 }
 
@@ -233,6 +273,7 @@ function buildApiMessages(messages, options = {}) {
         if (messages[i].role === 'user') { liveFromIdx = i; break; }
     }
     const retireStats = { retired: 0, retiredSavedBytes: 0 };
+    const mediaStats = { omittedAttachments: 0, omittedToolImages: 0 };
     // Idempotence: one args hash tombstones on BOTH the assistant's
     // tool_calls and the tool-message mirror — count it once per assembly.
     const appliedRetireHashes = new Set();
@@ -315,6 +356,12 @@ function buildApiMessages(messages, options = {}) {
                     const resolvedToolImages = msg.toolImages
                         .map(u => resolveToolImage(u, publicOrigin, readImageBytes))
                         .filter(u => u !== null);
+                    const omitted = msg.toolImages.length - resolvedToolImages.length;
+                    if (omitted > 0) {
+                        mediaStats.omittedToolImages += omitted;
+                        const note = `[System note: ${omitted} tool image(s) omitted from model input because they were non-images, unreadable, or larger than ${INLINE_IMAGE_MAX_BYTES / 1024 / 1024} MiB.]`;
+                        toolResultObj.content = (toolContent ? `${toolContent}\n\n` : '') + note;
+                    }
                     if (resolvedToolImages.length > 0) {
                         // An image-only tool result must not carry a text part:
                         // `text: ''` nested in tool_result.content is refused by
@@ -323,7 +370,7 @@ function buildApiMessages(messages, options = {}) {
                         // and poisons every resend of the history. Image-only
                         // tool_result content is accepted (#55).
                         toolResultObj.content = [
-                            ...(toolContent ? [{ type: 'text', text: toolContent }] : []),
+                            ...(toolResultObj.content ? [{ type: 'text', text: toolResultObj.content }] : []),
                             ...resolvedToolImages.map(url => ({ type: 'image_url', image_url: { url, detail: 'auto' } }))
                         ];
                     }
@@ -350,37 +397,43 @@ function buildApiMessages(messages, options = {}) {
                 : cleanUserContent;
 
             if (validAttachments.length > 0) {
-                const gatewayImageUrls = validAttachments
-                .map(att => resolveImageDataUrl(att, readImageBytes))
+                const resolvedAttachments = validAttachments.map((att, idx) => ({
+                    att,
+                    idx,
+                    image: resolveImageDataUrl(att, readImageBytes)
+                }));
+                const gatewayImageUrls = resolvedAttachments.map(entry => entry.image).filter(url => url !== null);
+                mediaStats.omittedAttachments += validAttachments.length - gatewayImageUrls.length;
 
-                // Attachment manifest: bucket URLs resolved to absolute, so every
-                // model (vision or not) gets awareness + a resolvable reference.
-                const manifestEntries = validAttachments
-                    .map((att, idx) => {
-                        const resolved = resolveImageUrl(att.dataUrl || att.url, publicOrigin);
-                        if (!resolved) return null;
-                        return { index: idx, name: att.name || 'unnamed', mime: att.type || 'unknown', url: resolved };
-                    })
-                    .filter(e => e !== null);
+                // Never place a data URL in the textual manifest: that would
+                // duplicate the entire binary payload outside the image part.
+                const manifestEntries = resolvedAttachments.map(({ att, idx, image }) => {
+                    const ref = parseFileRef(att._file);
+                    const bucketUrl = ref ? `/api/buckets/${ref.bucket}/${ref.id}${ref.ext ? `.${ref.ext}` : ''}` : null;
+                    const source = att.url || bucketUrl;
+                    const resolved = source && !source.startsWith('data:') ? resolveImageUrl(source, publicOrigin) : null;
+                    if (!resolved && image) return null;
+                    const url = resolved ? ` url="${resolved}"` : '';
+                    const omitted = !resolved && !image ? ' binary omitted from model input' : '';
+                    return `[attachment ${idx}: name="${att.name || 'unnamed'}" mime="${att.type || 'unknown'}"${url}${omitted}]`;
+                }).filter(entry => entry !== null);
+
+                let fullText = userContent;
+                if (manifestEntries.length > 0) {
+                    fullText = (fullText ? fullText + '\n' : '') + manifestEntries.join(' ');
+                }
+                // Auto-vision (runner-produced, stored on the attachment):
+                // a non-vision model receives the MCP vision analysis as
+                // text — real image understanding, not a false claim.
+                const analysisStr = validAttachments
+                    .map((att, idx) => att.visionAnalysis
+                        ? `[Auto-vision analysis of attachment ${idx} (name="${att.name || 'unnamed'}"): ${att.visionAnalysis}]`
+                        : null)
+                    .filter(e => e !== null)
+                    .join('\n');
+                if (analysisStr) fullText = (fullText ? fullText + '\n' : '') + analysisStr;
 
                 if (gatewayImageUrls.length > 0) {
-                    let fullText = userContent;
-                    if (manifestEntries.length > 0) {
-                        const manifestStr = manifestEntries.map(e =>
-                            `[attachment ${e.index}: name="${e.name}" mime="${e.mime}" url="${e.url}"]`
-                        ).join(' ');
-                        fullText = (userContent ? userContent + '\n' : '') + manifestStr;
-                    }
-                    // Auto-vision (runner-produced, stored on the attachment):
-                    // a non-vision model receives the MCP vision analysis as
-                    // text — real image understanding, not a false claim.
-                    const analysisStr = validAttachments
-                        .map((att, idx) => att.visionAnalysis
-                            ? `[Auto-vision analysis of attachment ${idx} (name="${att.name || 'unnamed'}"): ${att.visionAnalysis}]`
-                            : null)
-                        .filter(e => e !== null)
-                        .join('\n');
-                    if (analysisStr) fullText = (fullText ? fullText + '\n' : '') + analysisStr;
                     rawMessages.push({
                         role: 'user',
                         content: [
@@ -388,8 +441,8 @@ function buildApiMessages(messages, options = {}) {
                             ...gatewayImageUrls.map(url => ({ type: 'image_url', image_url: { url, detail: 'auto' } }))
                         ]
                     });
-                } else if (userContent) {
-                    rawMessages.push({ role: 'user', content: userContent });
+                } else if (fullText) {
+                    rawMessages.push({ role: 'user', content: fullText });
                 }
             } else if (userContent) {
                 rawMessages.push({ role: 'user', content: userContent });
@@ -525,7 +578,14 @@ function buildApiMessages(messages, options = {}) {
         }
     }
 
-    return { messages: merged, retireStats, rawMessages: merged };
+    if (mediaStats.omittedAttachments > 0 || mediaStats.omittedToolImages > 0) {
+        log?.warn?.('Omitted unsafe image payload(s) from model input', {
+            ...mediaStats,
+            maxImageBytes: INLINE_IMAGE_MAX_BYTES
+        }, 'ApiView');
+    }
+
+    return { messages: merged, retireStats, mediaStats, rawMessages: merged };
 }
 
-module.exports = { buildApiMessages, formatPreviewContextBlock, stripExtraTimestamps, withTimestamp, stripLeadingTs, withInputSource, formatMessageTs, LEADING_TS_REGEX, sanitizeToolArgs, resolveImageUrl, parseFileRef, parseBucketPath };
+module.exports = { buildApiMessages, formatPreviewContextBlock, stripExtraTimestamps, withTimestamp, stripLeadingTs, withInputSource, formatMessageTs, LEADING_TS_REGEX, sanitizeToolArgs, resolveImageUrl, parseFileRef, parseBucketPath, INLINE_IMAGE_MAX_BYTES, isSupportedImageMime, isSupportedImageExtension };

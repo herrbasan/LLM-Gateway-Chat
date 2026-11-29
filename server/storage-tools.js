@@ -261,8 +261,9 @@ const READ_CHUNK_THRESHOLD = 32 * 1024;
 // storage box on disk (no MCP wire, no base64 in any prompt), auto-downscales
 // > 2048 px via nMedia, and returns MCP-style image content parts — the runner
 // buckets them and the next request carries image_url parts. Transiency is
-// enforced by the runner: image_attach results are flagged and stripped from
-// request-building at the next run start (api-view checks toolImagesStripped).
+// enforced by the runner for every tool-produced image: results are stripped
+// from request-building at the next run start (api-view checks
+// toolImagesStripped), including legacy print.render images.
 // ============================================
 const ATTACH_MAX_BYTES = 4 * 1024 * 1024;
 const ATTACH_MAX_DIMENSION = 2048;

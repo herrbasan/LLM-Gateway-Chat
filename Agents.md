@@ -80,7 +80,7 @@ Vanilla JavaScript SPA + own Node.js backend. No build step. Connects to an LLM 
 | `server/runner.js` | ConversationRunner — single author of chat conversation state; gateway stream, tool loop, queued sends |
 | `server/arena-runner.js` | ArenaRunner — autonomous N-participant runner variant; no tools; refreshes store state every turn; derives turn/speaker from history on (re)start |
 | `server/conversation-store.js` | Shared stored-form authoring: append/insert-at/edit messages, session↔conversation resolution. nDB queries return detached copies over HTTP — **re-read (`await`) at every use point, never cache across writes** |
-| `server/api-view.js` | Stored → provider payload projection (ported `getMessagesForApi`), vision base64 inlining |
+| `server/api-view.js` | Stored → provider payload projection (ported `getMessagesForApi`); vision base64 inlining limited to supported images ≤4 MiB, with textual references/notes for omitted binaries; tool images are run-scoped |
 | `server/system-prompt.js` | System-prompt assembly (prime-directive blob + metadata + tool context) |
 | `server/mcp-pool.js`, `internal-tools.js` | Server-side tool execution (MCP SSE pool + internal archive/storage/bucket tools) |
 | `server/embed.js` | Embed pipeline: fire-and-forget, retry backoff, startup reconciliation, `embed.status` events |

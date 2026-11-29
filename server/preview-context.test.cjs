@@ -144,7 +144,7 @@ test('buildApiMessages: preview block also reaches a multimodal user turn', () =
             role: 'user',
             content: 'describe',
             createdAt: '2026-01-01T10:00:00',
-            attachments: [{ name: 'a.png', type: 'image/png', url: '/storage/images/a.png' }],
+            attachments: [{ name: 'a.png', type: 'image/png', url: 'https://example.com/images/a.png' }],
             previewContext: { paneOpen: true, title: 'Deck', page: 3 }
         }
     ], OPTS);

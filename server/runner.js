@@ -10,7 +10,7 @@
 
 const convStore = require('./conversation-store');
 const { TAIL_PAGE_SIZE } = convStore;
-const { buildApiMessages, parseFileRef, parseBucketPath, LEADING_TS_REGEX } = require('./api-view');
+const { buildApiMessages, parseFileRef, parseBucketPath, LEADING_TS_REGEX, INLINE_IMAGE_MAX_BYTES, isSupportedImageMime, isSupportedImageExtension } = require('./api-view');
 const { buildSystemPrompt } = require('./system-prompt');
 const { countApiMessages, breakdownApiMessages } = require('./token-count');
 const mcpPool = require('./mcp-pool');
@@ -762,19 +762,18 @@ class Runner {
         return messages.length > 0 && messages[messages.length - 1].role !== 'assistant';
     }
 
-    // Transient tool images (image_attach, #49): the pixels exist so the model
-    // can look at its own render DURING a run's hops. When a NEW run starts,
-    // the previous run's attached images stop riding requests — the message
-    // keeps toolImagesStripped so the UI can still show what was attached,
-    // while api-view resolves only unstripped toolImages into image parts.
-    // Stripping here (not per-hop) keeps the image visible across the whole
-    // render→look→fix loop of the run that produced it.
+    // Tool images are run-scoped: the pixels exist so the model can look at its
+    // own render DURING a run's hops. When a NEW run starts, previous tool images
+    // stop riding requests — the message keeps toolImagesStripped so the UI can
+    // still show them, while api-view resolves only unstripped images. Filtering
+    // all unstripped images also migrates legacy print.render results, which were
+    // permanent history before this policy covered every tool.
     async _stripTransientToolImages() {
         try {
             await this.refresh();
         } catch { return; } // conversation gone — nothing to strip
         const messages = this.conv.messages || [];
-        const pending = messages.filter(m => m.role === 'tool' && m.toolImagesTransient === true && Array.isArray(m.toolImages) && m.toolImages.length > 0);
+        const pending = messages.filter(m => m.role === 'tool' && m.toolImagesStripped !== true && Array.isArray(m.toolImages) && m.toolImages.length > 0);
         if (!pending.length) return;
         for (const m of pending) {
             m.toolImagesTransient = undefined;
@@ -840,11 +839,14 @@ class Runner {
         for (const m of messages) {
             for (const att of Array.isArray(m.attachments) ? m.attachments : []) {
                 const ref = parseFileRef(att?._file);
-                if (ref) jobs.push(load(ref.bucket, ref.id, ref.ext));
+                const mime = att?.dataUrl?.startsWith('data:') ? att.dataUrl.slice(5).split(/[;,]/, 1)[0] : att?.type;
+                const supported = mime ? isSupportedImageMime(mime) : (ref && isSupportedImageExtension(ref.ext));
+                if (ref && supported) jobs.push(load(ref.bucket, ref.id, ref.ext));
             }
+            if (m.toolImagesStripped === true) continue;
             for (const url of Array.isArray(m.toolImages) ? m.toolImages : []) {
                 const ref = parseBucketPath(url);
-                if (ref) jobs.push(load(ref.bucket, ref.id, ref.ext));
+                if (ref && isSupportedImageExtension(ref.ext)) jobs.push(load(ref.bucket, ref.id, ref.ext));
             }
         }
         await Promise.all(jobs);
@@ -1374,7 +1376,7 @@ class Runner {
                     toolArgs: args,
                     toolStatus: status,
                     toolImages: resultImages.length ? resultImages : undefined,
-                    toolImagesTransient: (tc.function.name === 'image_attach' && resultImages.length > 0) ? true : undefined,
+                    toolImagesTransient: resultImages.length > 0 ? true : undefined,
                     toolUi: resultUi || undefined,
                     tool_call_id: tc.id
                 }
@@ -1477,15 +1479,28 @@ class Runner {
             }
             return { text, images: [], ui };
         }
-        const texts = [], images = [];
+        const texts = [], images = [], omittedImages = [];
         for (const p of parts) {
             if (p?.type === 'text') texts.push(p.text || '');
             else if (p?.type === 'image' && p.data) {
-                const ext = ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/svg+xml': 'svg' })[p.mimeType] || 'bin';
+                const mime = String(p.mimeType || '').split(';', 1)[0].trim().toLowerCase();
+                const ext = ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/svg+xml': 'svg' })[mime];
+                if (!ext) {
+                    omittedImages.push(`unsupported MIME ${mime || 'unknown'}`);
+                    continue;
+                }
+                const buffer = Buffer.from(p.data, 'base64');
+                if (buffer.byteLength > INLINE_IMAGE_MAX_BYTES) {
+                    omittedImages.push(`${buffer.byteLength} bytes > ${INLINE_IMAGE_MAX_BYTES}-byte limit`);
+                    continue;
+                }
                 const filename = `tool_${Date.now()}_${images.length}.${ext}`;
-                const meta = await this.dbInstance.db.storeFile('images', Buffer.from(p.data, 'base64'), filename);
+                const meta = await this.dbInstance.db.storeFile('images', buffer, filename);
                 images.push(`/api/buckets/images/${meta.hash}.${meta.ext}`);
             }
+        }
+        if (omittedImages.length > 0) {
+            texts.push(`[System note: ${omittedImages.length} tool image(s) omitted from model input: ${omittedImages.join('; ')}.]`);
         }
         const joined = texts.join('\n');
         let ui = result?.ui && typeof result.ui === 'object' ? result.ui : null;
