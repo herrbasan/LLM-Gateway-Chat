@@ -11,6 +11,7 @@
 // No routine tool bubbles: this surface never appends messages to the thread.
 // ============================================
 import { preview } from './preview.js';
+import { isChangeDemoEnabled, shouldShowChangeUi } from './changes-feature.js';
 
 const DRAFT_CHAT_ID = '__draft';
 const DEMO_REQUEST = 'Change the demo heading to "Hello from the website-change example"';
@@ -71,6 +72,29 @@ class ChangesUI {
         this.sidebarObserver = null;
         this.allowed = false;
         this.sessionChecked = false;
+        this.enabled = false;
+    }
+
+    _hideAll() {
+        const el = this.el || document.getElementById('change-card');
+        if (el) {
+            el.hidden = true;
+            el.replaceChildren();
+        }
+        const indicator = document.getElementById('agent-task-indicator');
+        if (indicator?.dataset.changeAttention === '1') {
+            delete indicator.dataset.changeAttention;
+            delete indicator.dataset.changeAction;
+            indicator.textContent = '';
+            indicator.hidden = true;
+            indicator.title = '';
+            indicator.removeAttribute('role');
+            indicator.removeAttribute('tabindex');
+        }
+        for (const item of document.querySelectorAll('.chat-history-item[data-chat-id]')) {
+            item.querySelector('.change-sidebar-badge')?.remove();
+            item.classList.remove('has-change-attention');
+        }
     }
 
     // The example is an admin/demo surface: ordinary users never see it.
@@ -94,6 +118,11 @@ class ChangesUI {
 
     init() {
         if (this.el) return;
+        this.enabled = isChangeDemoEnabled();
+        if (!this.enabled) {
+            this._hideAll();
+            return;
+        }
         ensureStylesheet();
         const pane = document.querySelector('.chat-pane');
         if (!pane) return;
@@ -124,6 +153,10 @@ class ChangesUI {
         this.previewShown = false;
         this.requestDraft = '';
         this.refineDraft = '';
+        if (!this.enabled) {
+            this._hideAll();
+            return;
+        }
         if (!this.el) return;
         if (!this.allowed || !this._validChat()) {
             this._render();
@@ -134,7 +167,7 @@ class ChangesUI {
     }
 
     onChangeEvent(chatId, change) {
-        if (!this.el || !this.allowed || !change || typeof change !== 'object') return;
+        if (!this.enabled || !this.el || !this.allowed || !change || typeof change !== 'object') return;
         if (change.conversationId) {
             if (change.attention) this.attentionByConversation.set(change.conversationId, change.attention);
             else this.attentionByConversation.delete(change.conversationId);
@@ -153,7 +186,7 @@ class ChangesUI {
     }
 
     async load() {
-        if (!this.allowed || !this._validChat()) return;
+        if (!this.enabled || !this.allowed || !this._validChat()) return;
         const seq = ++this.loadSeq;
         const chatId = this.chatId;
         this.error = null;
@@ -205,7 +238,7 @@ class ChangesUI {
         this.sidebarObserver?.disconnect();
         try {
             const items = document.querySelectorAll('.chat-history-item[data-chat-id]');
-            if (!this.allowed) {
+            if (!this.enabled || !this.allowed) {
                 for (const item of items) {
                     item.querySelector('.change-sidebar-badge')?.remove();
                     item.classList.remove('has-change-attention');
@@ -273,12 +306,13 @@ class ChangesUI {
     _renderIndicator(change) {
         const indicator = document.getElementById('agent-task-indicator');
         if (!indicator) return;
+        if (!this.enabled) return;
         if (this._indicatorRendering) return;
         this._indicatorRendering = true;
         this.indicatorObserver?.disconnect();
         try {
             const attention = change?.attention || null;
-            if (!this.allowed || !this._validChat() || !attention) {
+            if (!shouldShowChangeUi({ enabled: this.enabled, allowed: this.allowed, chatId: this.chatId }) || !attention) {
                 if (indicator.dataset.changeAttention === '1') {
                     delete indicator.dataset.changeAttention;
                     delete indicator.dataset.changeAction;
@@ -488,7 +522,7 @@ class ChangesUI {
     _render() {
         const el = this.el;
         if (!el) return;
-        if (!this.allowed || !this._validChat()) {
+        if (!shouldShowChangeUi({ enabled: this.enabled, allowed: this.allowed, chatId: this.chatId })) {
             el.hidden = true;
             el.replaceChildren();
             this._renderIndicator(null);

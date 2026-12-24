@@ -2850,6 +2850,9 @@ const server = http.createServer(async (req, res) => {
       backendUrl: '',
       enableBackend: true,
       enableArchiveTools: true,
+      changeDemoEnabled: process.env.CHAT_CHANGE_DEMO_ENABLED !== undefined
+        ? process.env.CHAT_CHANGE_DEMO_ENABLED === '1'
+        : cfg.changeDemoEnabled === true,
       instructions
     };
     const body = `// Generated dynamically by server.js from .env\nwindow.CHAT_CONFIG = ${JSON.stringify(configObj, null, 4)};`;
