@@ -1,0 +1,161 @@
+/* M1 Change card — one staged work order for the demo app. Sits at the top
+   of the chat pane like the delegated-work indicator; hidden when the current
+   conversation has no Change (and for the unstarted draft). */
+#change-card {
+    margin: 0.5rem 1rem 0;
+    padding: 0.75rem 0.875rem;
+    background: var(--color-base);
+    border: thin solid var(--border-shade2);
+    border-left: 0.2rem solid var(--nui-accent, var(--text-color));
+    border-radius: 0.3rem;
+    color: var(--text-color);
+    font-size: 0.8125rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+}
+
+#change-card[hidden] {
+    display: none;
+}
+
+#change-card .change-header {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
+#change-card .change-title {
+    font-weight: 600;
+    flex: 1 1 auto;
+}
+
+#change-card .change-badge {
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    border: thin solid var(--border-shade2);
+    font-size: 0.7rem;
+    white-space: nowrap;
+}
+
+#change-card .change-badge[data-state='ready-to-apply'] {
+    border-color: var(--nui-accent, #2f6feb);
+}
+
+#change-card .change-badge[data-state='blocked'] {
+    border-color: var(--color-danger, #d32f2f);
+    color: var(--color-danger, #d32f2f);
+}
+
+#change-card .change-badge[data-state='applied'] {
+    border-color: #2e7d32;
+    color: #2e7d32;
+}
+
+#change-card .change-intent {
+    margin: 0;
+    font-weight: 500;
+}
+
+#change-card .change-milestones {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.6rem;
+    font-size: 0.75rem;
+    color: color-mix(in srgb, var(--text-color) 75%, transparent);
+}
+
+#change-card .change-milestones li::before {
+    content: '• ';
+}
+
+#change-card .change-milestones li.current {
+    color: var(--text-color);
+    font-weight: 600;
+}
+
+#change-card .change-facts {
+    display: grid;
+    gap: 0.3rem;
+}
+
+#change-card .change-fact {
+    display: grid;
+    grid-template-columns: 8.5rem 1fr;
+    gap: 0.5rem;
+    align-items: baseline;
+}
+
+#change-card .change-fact-label {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: color-mix(in srgb, var(--text-color) 65%, transparent);
+}
+
+#change-card .change-attention,
+#change-card .change-refusal {
+    margin: 0;
+    padding: 0.45rem 0.6rem;
+    border-radius: 0.25rem;
+    border: thin solid var(--border-shade2);
+}
+
+#change-card .change-refusal {
+    border-color: var(--color-danger, #d32f2f);
+    color: var(--color-danger, #d32f2f);
+    font-weight: 600;
+}
+
+#change-card .change-changed-list {
+    margin: 0.15rem 0 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+}
+
+#change-card .change-changed-list li {
+    padding: 0 0.35rem;
+    border-radius: 0.2rem;
+    border: thin solid var(--border-shade2);
+    font-size: 0.7rem;
+}
+
+#change-card .change-changed-list li.out-of-scope {
+    border-color: var(--color-danger, #d32f2f);
+    color: var(--color-danger, #d32f2f);
+}
+
+#change-card .change-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+}
+
+#change-card .change-row nui-input {
+    flex: 1 1 14rem;
+}
+
+#change-card .change-diagnostics-body {
+    margin: 0;
+    padding: 0.5rem;
+    max-height: 14rem;
+    overflow: auto;
+    background: color-mix(in srgb, var(--text-color) 6%, transparent);
+    border-radius: 0.25rem;
+    font-size: 0.7rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+#change-card .change-error {
+    color: var(--color-danger, #d32f2f);
+    margin: 0;
+}

@@ -357,7 +357,7 @@ function toPublicChange(doc, { includeDiagnostics = false } = {}) {
         attention: clone(doc.attention || null),
         preview: {
             url: `/api/changes/${doc.id}/preview/index.html`,
-            liveUrl: '/demo/index.html',
+            liveUrl: `/api/changes/${doc.id}/live/index.html`,
             revision: doc.revision
         },
         apply: doc.apply ? {

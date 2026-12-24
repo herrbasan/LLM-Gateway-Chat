@@ -21,7 +21,7 @@ const EVENT_NAMES = [
     'snapshot', 'run.start', 'run.retry', 'delta', 'tool.start', 'tool.end', 'tool.progress',
     'msg.assistant', 'msg.user', 'msg.deleted',
     'run.end', 'run.status', 'error', 'embed.status', 'model.changed',
-    'chat.progress'
+    'chat.progress', 'change.updated'
 ];
 
 // Event names the user-level list stream emits (sidebar sync across devices).

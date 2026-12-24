@@ -145,6 +145,7 @@ test('a plain-language request creates ONE Change in a staging worktree; refinem
     assert.deepEqual(created.scope.changed.map((c) => c.path), ['index.html']);
     assert.equal(created.checks[0].ok, true);
     assert.equal(created.preview.url, `/api/changes/${created.id}/preview/index.html`);
+    assert.equal(created.preview.liveUrl, `/api/changes/${created.id}/live/index.html`);
     assert.equal(created.agentTask.state, 'watching');
     assert.equal(created.agentTask.target.host, 'local-sandbox');
     assert.ok(created.milestones.some((m) => m.key === 'building'));

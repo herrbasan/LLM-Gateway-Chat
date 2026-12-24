@@ -3,11 +3,23 @@
 // routes object; the browser UI / preview pane and the chat model's tool seam
 // call these same routes (no browser UI in this slice).
 const { createChangeService, ChangeError } = require('./changes');
+const runner = require('./runner');
 
 module.exports = function createChangesRoutes({ requireAuth, json, readBody, log } = {}) {
     const service = createChangeService({
         log: typeof log === 'function' ? log : () => ({ info() {}, warn() {}, error() {}, debug() {} })
     });
+
+    // Live updates ride the existing runner SSE: only a mounted runner has
+    // attached views; the card also refreshes from the API response directly.
+    function broadcastChange(change) {
+        if (!change?.conversationId || !change?.owner?.userId) return;
+        try {
+            runner.peekRunner(change.owner.userId, change.conversationId)?.broadcast('change.updated', change);
+        } catch {
+            // Presentation fan-out only — the record is already durable.
+        }
+    }
 
     function fail(res, req, err) {
         const status = err instanceof ChangeError ? err.status : 500;
@@ -39,6 +51,7 @@ module.exports = function createChangesRoutes({ requireAuth, json, readBody, log
                     conversationId: typeof body.conversationId === 'string' ? body.conversationId : null,
                     request: body.request
                 });
+                broadcastChange(change);
                 json(res, { change }, 201, req);
             } catch (err) { fail(res, req, err); }
         },
@@ -83,6 +96,7 @@ module.exports = function createChangesRoutes({ requireAuth, json, readBody, log
                     changeId: id,
                     request: body.request
                 });
+                broadcastChange(change);
                 json(res, { change }, 200, req);
             } catch (err) { fail(res, req, err); }
         },
@@ -98,6 +112,7 @@ module.exports = function createChangesRoutes({ requireAuth, json, readBody, log
                     changeId: id,
                     by: typeof body.by === 'string' ? body.by : 'user'
                 });
+                broadcastChange(result.change);
                 json(res, result, result.applied ? 200 : 409, req);
             } catch (err) { fail(res, req, err); }
         },
@@ -113,6 +128,7 @@ module.exports = function createChangesRoutes({ requireAuth, json, readBody, log
                     changeId: id,
                     by: typeof body.by === 'string' ? body.by : 'user'
                 });
+                broadcastChange(result.change);
                 json(res, result, result.reverted ? 200 : 409, req);
             } catch (err) { fail(res, req, err); }
         },
@@ -143,22 +159,6 @@ module.exports = function createChangesRoutes({ requireAuth, json, readBody, log
                     live: true
                 });
                 await serveFile(res, req, result);
-            } catch (err) { fail(res, req, err); }
-        },
-
-        'GET /demo': async (req, res) => {
-            const authResult = requireAuth(req, res);
-            if (!authResult) return;
-            try {
-                await serveFile(res, req, await service.readLiveFile({ filePath: 'index.html' }));
-            } catch (err) { fail(res, req, err); }
-        },
-
-        'GET /demo/:file': async (req, res, { file }) => {
-            const authResult = requireAuth(req, res);
-            if (!authResult) return;
-            try {
-                await serveFile(res, req, await service.readLiveFile({ filePath: file }));
             } catch (err) { fail(res, req, err); }
         }
     };

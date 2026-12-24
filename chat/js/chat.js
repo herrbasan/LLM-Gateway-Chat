@@ -17,6 +17,7 @@ import { createVoiceAssistant } from './voice-assistant.js';
 import { preview } from './preview.js';
 import { hostedApps } from './hosted-app.js';
 import { runnerClient } from './runner-client.js';
+import { changesUI } from './changes-ui.js';
 
 // Fire-and-forget client log to server nLogger — never throws
 function _logTool(message, meta = {}) {
@@ -386,6 +387,7 @@ function attachRunnerEvents(chatId) {
         'run.retry'(d) { _runnerRunRetry(chatId, d); },
         'run.status'(d) { _runnerStatus(chatId, d); },
         'chat.progress'(d) { _runnerChatProgress(chatId, d); },
+        'change.updated'(d) { changesUI.onChangeEvent(chatId, d); },
         'run.state'(d) {
             const view = runnerViews.get(chatId);
             if (view) view.running = !!d.running;
@@ -1675,6 +1677,7 @@ async function init() {
     const activeId = await chatHistory.getActiveId();
     if (activeId && chatHistory.has(activeId)) {
         currentChatId = activeId;
+        changesUI.setChat(currentChatId);
         conversation = new Conversation(`chat-conversation-${currentChatId}`);
 
         // Cache in activeConversations for multi-conversation support
@@ -1696,6 +1699,7 @@ async function init() {
 
     // Initialize preview pane (needs DOM ready + NUI loaded for enableDrag)
     preview.init();
+    changesUI.init();
     // The initially opened chat owns the preview from the start — otherwise
     // currentSessionId stays null until the first switch.
     preview.setSession(currentChatId);
@@ -5515,6 +5519,7 @@ async function startNewChat() {
     // session/conversation docs are written by _materializeDraft on Start (or
     // on the first send), so an abandoned card leaves nothing behind.
     currentChatId = DRAFT_CHAT_ID;
+    changesUI.setChat(currentChatId);
     conversation = new Conversation(`chat-conversation-${DRAFT_CHAT_ID}`);
     activeConversations.set(DRAFT_CHAT_ID, conversation);
 
@@ -5733,6 +5738,7 @@ async function _materializeDraftSession({ model, title, systemPrompt }) {
 
     conversation = conv;
     currentChatId = newChatId;
+    changesUI.setChat(currentChatId);
     currentModel = model;
 
     // The draft becomes the real conversation: its preview session moves with it.
@@ -5798,6 +5804,7 @@ async function switchChat(targetChatId) {
     // can fire during the yield point and capture the old chatId, sending
     // the user's message into the wrong conversation.
     currentChatId = targetChatId;
+    changesUI.setChat(currentChatId);
     storage.setActiveChatId(currentChatId).catch(() => {});
 
     // Each conversation owns its preview state (items, marks, open flags); this
