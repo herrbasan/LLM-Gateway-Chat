@@ -1,0 +1,46 @@
+:root {
+    --demo-bg: #f5f7fb;
+    --demo-ink: #1d2433;
+    --demo-accent: #2f6feb;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    background: var(--demo-bg);
+    color: var(--demo-ink);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+#app {
+    width: min(32rem, 90vw);
+    padding: 2rem;
+    background: #ffffff;
+    border-radius: 0.75rem;
+    box-shadow: 0 1rem 2.5rem rgba(29, 36, 51, 0.12);
+}
+
+h1 {
+    margin-top: 0;
+    font-size: 1.75rem;
+}
+
+.lede {
+    color: #4a5568;
+}
+
+button {
+    padding: 0.5rem 1rem;
+    border: 0;
+    border-radius: 0.4rem;
+    background: var(--demo-accent);
+    color: #ffffff;
+    font: inherit;
+    cursor: pointer;
+}

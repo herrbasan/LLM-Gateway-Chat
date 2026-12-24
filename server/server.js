@@ -1359,6 +1359,7 @@ function queueEmbedRetry(instance, item, prevFails) {
 // ============================================
 
 const routes = {
+  ...require('./changes-routes')({ requireAuth, json, readBody, log: L }),
   
   // Health + server type detection
   'GET /health': async (req, res) => {
