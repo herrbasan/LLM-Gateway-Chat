@@ -13,6 +13,7 @@
 import { preview } from './preview.js';
 
 const DRAFT_CHAT_ID = '__draft';
+const DEMO_REQUEST = 'Change the demo heading to "Hello from the website-change example"';
 
 const MILESTONE_ORDER = ['understanding', 'building', 'checking', 'ready-to-apply', 'applied', 'reverted'];
 
@@ -68,6 +69,27 @@ class ChangesUI {
         this.wired = false;
         this.attentionByConversation = new Map();
         this.sidebarObserver = null;
+        this.allowed = false;
+        this.sessionChecked = false;
+    }
+
+    // The example is an admin/demo surface: ordinary users never see it.
+    async _initSession() {
+        this.sessionChecked = true;
+        try {
+            const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
+            const data = res.ok ? await res.json() : null;
+            this.allowed = data?.rights?.admin === true;
+        } catch {
+            this.allowed = false;
+        }
+        this._render();
+        if (!this.allowed) {
+            this._renderIndicator(null);
+            return;
+        }
+        this._refreshAllAttention();
+        if (this._validChat()) this.load();
     }
 
     init() {
@@ -88,8 +110,7 @@ class ChangesUI {
         this._watchIndicator();
         this._watchSidebar();
         this._render();
-        this._refreshAllAttention();
-        if (this._validChat()) this.load();
+        this._initSession();
     }
 
     setChat(chatId) {
@@ -104,7 +125,7 @@ class ChangesUI {
         this.requestDraft = '';
         this.refineDraft = '';
         if (!this.el) return;
-        if (!this._validChat()) {
+        if (!this.allowed || !this._validChat()) {
             this._render();
             this._renderIndicator(null);
             return;
@@ -113,7 +134,7 @@ class ChangesUI {
     }
 
     onChangeEvent(chatId, change) {
-        if (!this.el || !change || typeof change !== 'object') return;
+        if (!this.el || !this.allowed || !change || typeof change !== 'object') return;
         if (change.conversationId) {
             if (change.attention) this.attentionByConversation.set(change.conversationId, change.attention);
             else this.attentionByConversation.delete(change.conversationId);
@@ -132,7 +153,7 @@ class ChangesUI {
     }
 
     async load() {
-        if (!this._validChat()) return;
+        if (!this.allowed || !this._validChat()) return;
         const seq = ++this.loadSeq;
         const chatId = this.chatId;
         this.error = null;
@@ -184,6 +205,13 @@ class ChangesUI {
         this.sidebarObserver?.disconnect();
         try {
             const items = document.querySelectorAll('.chat-history-item[data-chat-id]');
+            if (!this.allowed) {
+                for (const item of items) {
+                    item.querySelector('.change-sidebar-badge')?.remove();
+                    item.classList.remove('has-change-attention');
+                }
+                return;
+            }
             for (const item of items) {
                 const attention = this.attentionByConversation.get(item.dataset.chatId);
                 let badge = item.querySelector('.change-sidebar-badge');
@@ -250,7 +278,7 @@ class ChangesUI {
         this.indicatorObserver?.disconnect();
         try {
             const attention = change?.attention || null;
-            if (!this._validChat() || !attention) {
+            if (!this.allowed || !this._validChat() || !attention) {
                 if (indicator.dataset.changeAttention === '1') {
                     delete indicator.dataset.changeAttention;
                     delete indicator.dataset.changeAction;
@@ -343,8 +371,8 @@ class ChangesUI {
     }
 
     async _create() {
-        const request = this.requestDraft.trim();
-        if (!request || this.busy || !this._validChat()) return;
+        const request = this.requestDraft.trim() || DEMO_REQUEST;
+        if (this.busy || !this._validChat()) return;
         this._setBusy(true);
         const res = await api('POST', '/api/changes', { request, conversationId: this.chatId });
         this.busy = false;
@@ -460,7 +488,7 @@ class ChangesUI {
     _render() {
         const el = this.el;
         if (!el) return;
-        if (!this._validChat()) {
+        if (!this.allowed || !this._validChat()) {
             el.hidden = true;
             el.replaceChildren();
             this._renderIndicator(null);
@@ -474,13 +502,11 @@ class ChangesUI {
         if (!change) {
             parts.push(`
                 <div class="change-header">
-                    <span class="change-title">Demo app change</span>
-                    <span class="change-badge">No change yet</span>
+                    <span class="change-title">Try the website-change example</span>
                 </div>
-                <p class="change-intent">Describe one change to the demo web app. It builds in an isolated staging copy and waits for your approval before going live.</p>
+                <p class="change-intent">This example changes a small demonstration website so you can try the idea safely. Open the preview to see the result, apply it if you like it, and undo it whenever you want. Your conversations and the rest of the app are left untouched.</p>
                 <div class="change-row">
-                    <nui-input><input type="text" data-change-input="request" placeholder="e.g. Change the demo heading to &quot;Hello from M1&quot;" value="${esc(this.requestDraft)}"${busy}></nui-input>
-                    <nui-button variant="primary"><button type="button" data-change-action="create"${busy}>Start Change</button></nui-button>
+                    <nui-button variant="primary"><button type="button" data-change-action="create"${busy}>Try the website-change example</button></nui-button>
                 </div>
                 ${this.error ? `<p class="change-error" role="alert">${esc(this.error)}</p>` : ''}
             `);
@@ -545,7 +571,7 @@ class ChangesUI {
 
         el.innerHTML = `
             <div class="change-header">
-                <span class="change-title">Demo app change · revision ${esc(change.revision)}</span>
+                <span class="change-title">Website-change example · revision ${esc(change.revision)}</span>
                 <span class="change-badge" data-state="${esc(change.state)}">${esc(milestoneLabel)}</span>
             </div>
             <p class="change-intent">${esc(change.intent)}</p>
