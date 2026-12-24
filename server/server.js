@@ -3024,14 +3024,17 @@ setInterval(async () => {
 startBackend()
   .then(() => initNvdb())
   .then(() => {
-    server.listen(PORT, () => {
+    const onListening = () => {
       if (logger) {
           logger.info('Chat Backend running', { port: PORT }, 'Server');
           logger.info('Health endpoint', { url: `http://localhost:${PORT}/health` }, 'Server');
       } else {
           console.log(`Chat Backend running on port ${PORT}`);
       }
-    });
+    };
+    const bindHost = process.env.CHAT_BIND_HOST || null;
+    if (bindHost) server.listen(PORT, bindHost, onListening);
+    else server.listen(PORT, onListening);
   })
   .catch(err => {
     logger?.error('FATAL: startup failed', err, { ndbUrl: NDB_URL, ndbUsersDb: NDB_USERS_DB, nvdbUrl: NVDB_URL, collection: NVDB_COLLECTION }, 'Server');

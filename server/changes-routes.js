@@ -3,12 +3,46 @@
 // routes object; the browser UI / preview pane and the chat model's tool seam
 // call these same routes (no browser UI in this slice).
 const { createChangeService, ChangeError } = require('./changes');
+const { createStagingTargetServer } = require('./staging-target');
 const runner = require('./runner');
 
 module.exports = function createChangesRoutes({ requireAuth, json, readBody, log } = {}) {
     const service = createChangeService({
         log: typeof log === 'function' ? log : () => ({ info() {}, warn() {}, error() {}, debug() {} })
     });
+    // Private loopback staging target: bound to 127.0.0.1:0, reachable only by
+    // this server's authenticated preview proxy. Never sent to the client.
+    const stagingTarget = createStagingTargetServer();
+
+    async function handlePreviewProxy(req, res, { id, file }) {
+        const authResult = requireAuth(req, res);
+        if (!authResult) return;
+        try {
+            const target = await service.resolvePreviewTarget({
+                user: authResult.user,
+                dbInstance: authResult.dbInstance,
+                changeId: id
+            });
+            let relPath;
+            try { relPath = decodeURIComponent(file || 'index.html'); } catch {
+                json(res, { error: 'Malformed preview path' }, 400, req);
+                return;
+            }
+            const { port } = await stagingTarget.ensureStarted();
+            stagingTarget.register(id, target.worktreePath);
+            const encodedPath = relPath.replace(/\\/g, '/').split('/').filter(Boolean).map(encodeURIComponent).join('/');
+            const upstreamUrl = `http://127.0.0.1:${port}/changes/${encodeURIComponent(id)}/${encodedPath}`;
+            const upstream = await fetch(upstreamUrl, { redirect: 'manual' });
+            const body = Buffer.from(await upstream.arrayBuffer());
+            res.writeHead(upstream.status, {
+                'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
+                'Content-Length': body.length,
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff'
+            });
+            res.end(body);
+        } catch (err) { fail(res, req, err); }
+    }
 
     // Live updates ride the existing runner SSE: only a mounted runner has
     // attached views; the card also refreshes from the API response directly.
@@ -133,19 +167,20 @@ module.exports = function createChangesRoutes({ requireAuth, json, readBody, log
             } catch (err) { fail(res, req, err); }
         },
 
-        'GET /api/changes/:id/preview/:file': async (req, res, { id, file }) => {
+        'GET /api/changes/:id/preview': async (req, res, { id }) => {
             const authResult = requireAuth(req, res);
             if (!authResult) return;
-            try {
-                const result = await service.readChangeFile({
-                    user: authResult.user,
-                    dbInstance: authResult.dbInstance,
-                    changeId: id,
-                    filePath: file
-                });
-                await serveFile(res, req, result);
-            } catch (err) { fail(res, req, err); }
+            res.writeHead(302, {
+                Location: `/api/changes/${encodeURIComponent(id)}/preview/`,
+                'Cache-Control': 'no-store'
+            });
+            res.end();
         },
+
+        // Authenticated same-origin preview: owner grant checked, private
+        // staging target resolved server-side, proxied to 127.0.0.1. Relative
+        // asset requests under /preview/ hit this same route.
+        'GET /api/changes/:id/preview/:file': handlePreviewProxy,
 
         'GET /api/changes/:id/live/:file': async (req, res, { id, file }) => {
             const authResult = requireAuth(req, res);

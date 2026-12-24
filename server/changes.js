@@ -356,7 +356,7 @@ function toPublicChange(doc, { includeDiagnostics = false } = {}) {
         verified: clone(doc.verified || null),
         attention: clone(doc.attention || null),
         preview: {
-            url: `/api/changes/${doc.id}/preview/index.html`,
+            url: `/api/changes/${doc.id}/preview/`,
             liveUrl: `/api/changes/${doc.id}/live/index.html`,
             revision: doc.revision
         },
@@ -804,6 +804,19 @@ function createChangeService(options = {}) {
         return list.map((d) => toPublicChange(d, { includeDiagnostics }));
     }
 
+    // Authenticated owner grant for the preview proxy: the caller must own the
+    // Change. The private staging worktree path is resolved server-side only.
+    async function resolvePreviewTarget({ user, dbInstance, changeId } = {}) {
+        const db = dbInstance?.db;
+        if (!user?.id || !db) throw new ChangeError('resolvePreviewTarget: user and dbInstance required', 400);
+        const doc = await loadOwnedChange(db, user, changeId);
+        const worktreePath = doc.staging?.worktreePath;
+        if (!worktreePath || !fs.existsSync(worktreePath)) {
+            throw new ChangeError('The staging copy for this change is missing.', 404);
+        }
+        return { changeId: doc.id, worktreePath };
+    }
+
     // Integration seam for the preview pane / live demo: read one file from the
     // staging worktree or the live repo, confined to the target directory.
     async function readChangeFile({ user, dbInstance, changeId, filePath, live = false } = {}) {
@@ -857,6 +870,7 @@ function createChangeService(options = {}) {
         revertChange,
         getChange,
         listChanges,
+        resolvePreviewTarget,
         readChangeFile,
         readLiveFile,
         evaluate: async ({ user, dbInstance, changeId }) => {

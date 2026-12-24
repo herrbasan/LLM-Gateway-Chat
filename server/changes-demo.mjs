@@ -54,6 +54,7 @@ async function waitHealth(url, child, label) {
 }
 
 const port = Number(arg('port', process.env.CHAT_DEMO_PORT || 18081));
+const bindHost = arg('host', process.env.CHAT_BIND_HOST || '127.0.0.1');
 const ndbPort = Number(arg('ndb-port', process.env.CHAT_DEMO_NDB_PORT || 18323));
 const dataDir = arg('dir', process.env.CHAT_CHANGE_DEMO_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'm1-changes-demo-')));
 fs.mkdirSync(dataDir, { recursive: true });
@@ -98,6 +99,7 @@ const backend = spawn(process.execPath, [path.join(repoRoot, 'server', 'server.j
         CHAT_USERS_DB: path.join(dataDir, 'users_db', 'data.jsonl'),
         CHAT_CHANGE_TARGET_ROOT: path.join(dataDir, 'change-demo'),
         CHAT_PUBLIC_ORIGIN: `http://127.0.0.1:${port}`,
+        CHAT_BIND_HOST: bindHost,
         CHAT_EMBED_URL: process.env.CHAT_EMBED_URL || 'http://127.0.0.1:1',
         LLM_GATEWAY_URL: process.env.LLM_GATEWAY_URL || 'http://127.0.0.1:3400',
         MCP_URL: process.env.MCP_URL || '',
@@ -109,6 +111,6 @@ backend.stdout.on('data', (chunk) => process.stdout.write(`[server] ${chunk}`));
 backend.stderr.on('data', (chunk) => process.stderr.write(`[server] ${chunk}`));
 await waitHealth(`http://127.0.0.1:${port}/health`, backend, 'chat backend');
 
-console.log(`M1_DEMO_READY url=http://127.0.0.1:${port}/chat/ user=chat_user password=chat2026 data=${dataDir}`);
-console.log(`M1_DEMO_TARGET=${path.join(dataDir, 'change-demo')}`);
+console.log(`M1_DEMO_READY url=http://127.0.0.1:${port}/chat/ bind=${bindHost} user=chat_user password=chat2026 data=${dataDir}`);
+console.log(`M1_DEMO_TARGET=${path.join(dataDir, 'change-demo')} (private staging target is loopback-only)`);
 setInterval(() => {}, 1 << 30);

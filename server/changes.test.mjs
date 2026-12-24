@@ -18,6 +18,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { createNdbClient } = require('./ndb-client');
 const { createChangeService, ChangeError } = require('./changes');
+const { createStagingTargetServer } = require('./staging-target');
 
 const NDB_EXE = process.env.NDB_EXE || 'D:\\DEV\\nDB\\target\\release\\ndb.exe';
 const USER = { id: 'user_m1', username: 'm1_user' };
@@ -144,8 +145,10 @@ test('a plain-language request creates ONE Change in a staging worktree; refinem
     assert.equal(created.scope.ok, true);
     assert.deepEqual(created.scope.changed.map((c) => c.path), ['index.html']);
     assert.equal(created.checks[0].ok, true);
-    assert.equal(created.preview.url, `/api/changes/${created.id}/preview/index.html`);
+    assert.equal(created.preview.url, `/api/changes/${created.id}/preview/`);
     assert.equal(created.preview.liveUrl, `/api/changes/${created.id}/live/index.html`);
+    assert.ok(!/^https?:\/\//.test(created.preview.url), 'preview URL is same-origin, never a host/port');
+    assert.ok(!created.preview.url.includes('127.0.0.1') && !created.preview.url.includes('192.168.'));
     assert.equal(created.agentTask.state, 'watching');
     assert.equal(created.agentTask.target.host, 'local-sandbox');
     assert.ok(created.milestones.some((m) => m.key === 'building'));
@@ -270,6 +273,43 @@ test('ownership is enforced: another user cannot read, apply, or revert the Chan
         service.applyChange({ user: OTHER_USER, dbInstance, changeId: created.id }),
         (err) => err instanceof ChangeError && err.status === 404
     );
+    await assert.rejects(
+        service.resolvePreviewTarget({ user: OTHER_USER, dbInstance, changeId: created.id }),
+        (err) => err instanceof ChangeError && err.status === 404,
+        'cross-owner preview grant is denied'
+    );
+});
+
+test('private staging target binds loopback only and serves root HTML plus relative assets', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-staging-target-'));
+    tempRoots.push(dir);
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><link rel="stylesheet" href="styles.css"><h1 id="heading">Hi</h1><script src="app.js"></script>');
+    fs.writeFileSync(path.join(dir, 'styles.css'), 'body { background: #f5f7fb; }');
+    fs.writeFileSync(path.join(dir, 'app.js'), 'console.log("demo");');
+    const target = createStagingTargetServer();
+    try {
+        const bind = await target.ensureStarted();
+        assert.equal(bind.host, '127.0.0.1', 'staging target binds loopback only');
+        target.register('chg_test', dir);
+        const root = await fetch(`http://127.0.0.1:${bind.port}/changes/chg_test/index.html`);
+        assert.equal(root.status, 200);
+        assert.match(root.headers.get('content-type'), /text\/html/);
+        const html = await root.text();
+        assert.match(html, /href="styles\.css"/);
+        assert.ok(!/https?:\/\//.test(html), 'staging HTML carries no host');
+        const css = await fetch(`http://127.0.0.1:${bind.port}/changes/chg_test/styles.css`);
+        assert.equal(css.status, 200);
+        assert.match(css.headers.get('content-type'), /text\/css/);
+        const js = await fetch(`http://127.0.0.1:${bind.port}/changes/chg_test/app.js`);
+        assert.equal(js.status, 200);
+        assert.match(js.headers.get('content-type'), /javascript/);
+        const traversal = await fetch(`http://127.0.0.1:${bind.port}/changes/chg_test/..%2F..%2Fetc%2Fpasswd`);
+        assert.notEqual(traversal.status, 200, 'path traversal is refused');
+        const unknown = await fetch(`http://127.0.0.1:${bind.port}/changes/other_change/index.html`);
+        assert.equal(unknown.status, 404);
+    } finally {
+        await target.close();
+    }
 });
 
 test('attention is durable server state: survives a reload and clears on server-observed resolution', async () => {
