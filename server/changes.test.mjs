@@ -221,6 +221,8 @@ test('an out-of-scope edit blocks Apply with a plain-language reason and leaves 
     assert.equal(refused.applied, false);
     assert.equal(refused.change.state, 'blocked');
     assert.equal(refused.change.attention.kind, 'out-of-scope');
+    assert.equal(refused.change.attention.decision, 'fix-needed');
+    assert.match(refused.change.attention.label, /Apply blocked/i);
     assert.match(refused.reason, /outside the agreed scope/i);
     assert.match(refused.reason, /deploy\.config\.json/);
     assert.equal(refused.change.verified.ok, false);
@@ -268,6 +270,39 @@ test('ownership is enforced: another user cannot read, apply, or revert the Chan
         service.applyChange({ user: OTHER_USER, dbInstance, changeId: created.id }),
         (err) => err instanceof ChangeError && err.status === 404
     );
+});
+
+test('attention is durable server state: survives a reload and clears on server-observed resolution', async () => {
+    const { service } = makeTarget();
+    const { dbInstance } = await freshDb();
+    const created = await service.createChange({
+        user: USER, dbInstance, conversationId: CONVERSATION,
+        request: 'Change the demo heading to "Attention state"'
+    });
+    assert.equal(created.attention.kind, 'preview-ready');
+    assert.equal(created.attention.label, 'Preview ready');
+    assert.equal(created.attention.decision, 'preview-ready');
+    assert.deepEqual(created.attention.action, { kind: 'preview', label: 'Open staging preview' });
+
+    const reloaded = await service.getChange({ user: USER, dbInstance, changeId: created.id });
+    assert.equal(reloaded.attention.kind, 'preview-ready', 'unresolved attention survives a fresh read/reload');
+
+    const refined = await service.refineChange({
+        user: USER, dbInstance, changeId: created.id,
+        request: 'Change the demo heading to "Attention after refine"'
+    });
+    assert.equal(refined.revision, 2);
+    assert.equal(refined.attention.kind, 'preview-ready');
+
+    const applied = await service.applyChange({ user: USER, dbInstance, changeId: created.id });
+    assert.equal(applied.applied, true);
+    assert.equal(applied.change.attention, null, 'server-observed Apply clears attention');
+    const afterApply = await service.getChange({ user: USER, dbInstance, changeId: created.id });
+    assert.equal(afterApply.attention, null);
+
+    const reverted = await service.revertChange({ user: USER, dbInstance, changeId: created.id });
+    assert.equal(reverted.reverted, true);
+    assert.equal(reverted.change.attention, null);
 });
 
 test('an unrecognized request still creates the Change but blocks with a plain-language decision', async () => {

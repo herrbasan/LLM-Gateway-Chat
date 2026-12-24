@@ -159,3 +159,34 @@
     color: var(--color-danger, #d32f2f);
     margin: 0;
 }
+
+#change-card .change-decision-action {
+    font-weight: 600;
+}
+
+#change-card.change-card-flash {
+    box-shadow: 0 0 0 0.15rem var(--nui-accent, #2f6feb);
+}
+
+#agent-task-indicator[data-change-attention='1'] {
+    cursor: pointer;
+    border-left-color: var(--color-danger, #d97706);
+    font-weight: 500;
+}
+
+#agent-task-indicator[data-change-attention='1']:hover,
+#agent-task-indicator[data-change-attention='1']:focus-visible {
+    border-left-color: var(--nui-accent, #2f6feb);
+    outline: thin solid var(--nui-accent, #2f6feb);
+}
+
+.chat-history-item .change-sidebar-badge {
+    margin-left: 0.4rem;
+    padding: 0 0.35rem;
+    border-radius: 999px;
+    border: thin solid var(--color-danger, #d32f2f);
+    color: var(--color-danger, #d32f2f);
+    font-size: 0.65rem;
+    white-space: nowrap;
+    flex: 0 0 auto;
+}

@@ -66,6 +66,8 @@ class ChangesUI {
         this.loadSeq = 0;
         this.el = null;
         this.wired = false;
+        this.attentionByConversation = new Map();
+        this.sidebarObserver = null;
     }
 
     init() {
@@ -82,7 +84,11 @@ class ChangesUI {
         else pane.appendChild(el);
         this.el = el;
         this._wire();
+        this._wireIndicator();
+        this._watchIndicator();
+        this._watchSidebar();
         this._render();
+        this._refreshAllAttention();
         if (this._validChat()) this.load();
     }
 
@@ -100,14 +106,20 @@ class ChangesUI {
         if (!this.el) return;
         if (!this._validChat()) {
             this._render();
+            this._renderIndicator(null);
             return;
         }
         this.load();
     }
 
     onChangeEvent(chatId, change) {
-        if (!this.el || !chatId || chatId !== this.chatId) return;
-        if (!change || typeof change !== 'object') return;
+        if (!this.el || !change || typeof change !== 'object') return;
+        if (change.conversationId) {
+            if (change.attention) this.attentionByConversation.set(change.conversationId, change.attention);
+            else this.attentionByConversation.delete(change.conversationId);
+            this._renderSidebarBadges();
+        }
+        if (!chatId || chatId !== this.chatId) return;
         if (this.change && change.id !== this.change.id) return;
         this.change = change;
         this.refusal = null;
@@ -134,9 +146,158 @@ class ChangesUI {
         }
         const changes = Array.isArray(res.data.changes) ? res.data.changes : [];
         this.change = changes[0] || null;
+        if (this.change) {
+            if (this.change.attention) this.attentionByConversation.set(chatId, this.change.attention);
+            else this.attentionByConversation.delete(chatId);
+        }
         this.diagnostics = null;
         this.diagnosticsOpen = false;
         this._render();
+        this._refreshAllAttention();
+    }
+
+    // Attention is server state: reload/restart restores it from durable
+    // Change docs, and the sidebar badges follow the same map.
+    async _refreshAllAttention() {
+        const res = await api('GET', '/api/changes');
+        if (!res.ok) return;
+        const list = Array.isArray(res.data.changes) ? res.data.changes : [];
+        const next = new Map();
+        for (const change of list) {
+            if (change.attention && change.conversationId) next.set(change.conversationId, change.attention);
+        }
+        this.attentionByConversation = next;
+        this._renderSidebarBadges();
+    }
+
+    _watchSidebar() {
+        if (this.sidebarObserver) return;
+        const list = document.getElementById('chat-history-list');
+        if (!list) return;
+        this.sidebarObserver = new MutationObserver(() => this._renderSidebarBadges());
+        this.sidebarObserver.observe(list, { childList: true, subtree: true });
+    }
+
+    _renderSidebarBadges() {
+        if (this._badgeRendering) return;
+        this._badgeRendering = true;
+        this.sidebarObserver?.disconnect();
+        try {
+            const items = document.querySelectorAll('.chat-history-item[data-chat-id]');
+            for (const item of items) {
+                const attention = this.attentionByConversation.get(item.dataset.chatId);
+                let badge = item.querySelector('.change-sidebar-badge');
+                if (!attention) {
+                    if (badge) badge.remove();
+                    item.classList.remove('has-change-attention');
+                    continue;
+                }
+                item.classList.add('has-change-attention');
+                if (!badge) {
+                    badge = document.createElement('span');
+                    badge.className = 'change-sidebar-badge';
+                    const host = item.querySelector('.chat-history-item-top-row') || item;
+                    host.appendChild(badge);
+                }
+                const text = attention.label || 'Needs attention';
+                if (badge.textContent !== text) badge.textContent = text;
+                badge.title = attention.message || attention.label || 'Needs attention';
+            }
+        } finally {
+            this._badgeRendering = false;
+            const list = document.getElementById('chat-history-list');
+            if (this.sidebarObserver && list) {
+                this.sidebarObserver.observe(list, { childList: true, subtree: true });
+            }
+        }
+    }
+
+    _wireIndicator() {
+        const indicator = document.getElementById('agent-task-indicator');
+        if (!indicator) return;
+        indicator.addEventListener('click', () => {
+            if (indicator.dataset.changeAttention === '1') this._routeToCard();
+        });
+        indicator.addEventListener('keydown', (event) => {
+            if (indicator.dataset.changeAttention !== '1') return;
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                this._routeToCard();
+            }
+        });
+    }
+
+    _watchIndicator() {
+        if (this.indicatorObserver) return;
+        const indicator = document.getElementById('agent-task-indicator');
+        if (!indicator) return;
+        this.indicatorObserver = new MutationObserver(() => {
+            if (this._indicatorRendering) return;
+            const attention = this._validChat() ? this.change?.attention : null;
+            if (!attention) return;
+            if (indicator.hidden || indicator.dataset.changeAttention !== '1') {
+                this._renderIndicator(this.change);
+            }
+        });
+        this.indicatorObserver.observe(indicator, { attributes: true, attributeFilter: ['hidden', 'data-change-attention'], childList: true });
+    }
+
+    _renderIndicator(change) {
+        const indicator = document.getElementById('agent-task-indicator');
+        if (!indicator) return;
+        if (this._indicatorRendering) return;
+        this._indicatorRendering = true;
+        this.indicatorObserver?.disconnect();
+        try {
+            const attention = change?.attention || null;
+            if (!this._validChat() || !attention) {
+                if (indicator.dataset.changeAttention === '1') {
+                    delete indicator.dataset.changeAttention;
+                    delete indicator.dataset.changeAction;
+                    indicator.textContent = '';
+                    indicator.hidden = true;
+                    indicator.title = '';
+                    indicator.removeAttribute('role');
+                    indicator.removeAttribute('tabindex');
+                }
+                return;
+            }
+            const actionLabel = attention.action?.label || attention.nextAction || '';
+            indicator.dataset.changeAttention = '1';
+            indicator.dataset.changeAction = attention.action?.kind || '';
+            const text = `Change · ${attention.label || 'Decision needed'} — ${attention.message || ''}`.trim();
+            if (indicator.textContent !== text) indicator.textContent = text;
+            indicator.title = `${attention.message || attention.label || ''}${actionLabel ? ` Next: ${actionLabel}.` : ''} Select to open the Change card.`;
+            indicator.setAttribute('role', 'button');
+            indicator.tabIndex = 0;
+            indicator.setAttribute('aria-label', indicator.title);
+            indicator.hidden = false;
+        } finally {
+            this._indicatorRendering = false;
+            if (this.indicatorObserver) {
+                this.indicatorObserver.observe(indicator, { attributes: true, attributeFilter: ['hidden', 'data-change-attention'], childList: true });
+            }
+        }
+    }
+
+    _routeToCard() {
+        const card = this.el;
+        if (!card) return;
+        card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        card.classList.remove('change-card-flash');
+        void card.offsetWidth;
+        card.classList.add('change-card-flash');
+        setTimeout(() => card.classList.remove('change-card-flash'), 1400);
+        const actionKind = this.change?.attention?.action?.kind;
+        const target = actionKind === 'apply'
+            ? card.querySelector('[data-change-action="apply"]')
+            : actionKind === 'preview'
+                ? card.querySelector('[data-change-action="preview"]')
+                : actionKind === 'refine'
+                    ? (card.querySelector('[data-change-input="refine"]') || card.querySelector('[data-change-action="refine"]'))
+                    : card.querySelector('[data-change-action="apply"], [data-change-action="refine"], [data-change-action="preview"]');
+        const focusable = target?.matches?.('input,button') ? target : target?.querySelector?.('input,button');
+        focusable?.focus?.({ preventScroll: true });
     }
 
     _wire() {
@@ -175,6 +336,12 @@ class ChangesUI {
         this._render();
     }
 
+    _syncAttention(change) {
+        if (!change?.conversationId) return;
+        if (change.attention) this.attentionByConversation.set(change.conversationId, change.attention);
+        else this.attentionByConversation.delete(change.conversationId);
+    }
+
     async _create() {
         const request = this.requestDraft.trim();
         if (!request || this.busy || !this._validChat()) return;
@@ -187,6 +354,7 @@ class ChangesUI {
             return;
         }
         this.change = res.data.change;
+        this._syncAttention(this.change);
         this.requestDraft = '';
         this.refusal = null;
         this.error = null;
@@ -208,6 +376,7 @@ class ChangesUI {
             return;
         }
         this.change = res.data.change;
+        this._syncAttention(this.change);
         this.refineDraft = '';
         this.refusal = null;
         this.error = null;
@@ -222,7 +391,10 @@ class ChangesUI {
         this._setBusy(true);
         const res = await api('POST', `/api/changes/${encodeURIComponent(this.change.id)}/apply`, { by: 'user' });
         this.busy = false;
-        if (res.data?.change) this.change = res.data.change;
+        if (res.data?.change) {
+            this.change = res.data.change;
+            this._syncAttention(this.change);
+        }
         if (res.ok && res.data?.applied) {
             this.refusal = null;
             this.error = null;
@@ -237,7 +409,10 @@ class ChangesUI {
         this._setBusy(true);
         const res = await api('POST', `/api/changes/${encodeURIComponent(this.change.id)}/revert`, { by: 'user' });
         this.busy = false;
-        if (res.data?.change) this.change = res.data.change;
+        if (res.data?.change) {
+            this.change = res.data.change;
+            this._syncAttention(this.change);
+        }
         if (res.ok && res.data?.reverted) {
             this.refusal = null;
             this.error = null;
@@ -288,6 +463,7 @@ class ChangesUI {
         if (!this._validChat()) {
             el.hidden = true;
             el.replaceChildren();
+            this._renderIndicator(null);
             return;
         }
         el.hidden = false;
@@ -309,6 +485,7 @@ class ChangesUI {
                 ${this.error ? `<p class="change-error" role="alert">${esc(this.error)}</p>` : ''}
             `);
             el.innerHTML = parts.join('');
+            this._renderIndicator(null);
             return;
         }
 
@@ -358,6 +535,8 @@ class ChangesUI {
         const canRevert = change.state === 'applied';
         const canRefine = change.state === 'ready-to-apply' || change.state === 'blocked';
         const attention = change.attention?.message || null;
+        const attentionLabel = change.attention?.label || 'Decision needed';
+        const attentionAction = change.attention?.action?.label || change.attention?.nextAction || null;
         const refusal = this.refusal || null;
         const diagnosticsCount = this.diagnostics ? this.diagnostics.length : change.diagnosticsCount || 0;
         const diagnosticsBody = this.diagnosticsOpen
@@ -389,7 +568,7 @@ class ChangesUI {
                     <span class="change-check" data-ok="${check?.ok === true ? 'true' : 'false'}">${esc(checkText)}</span>
                 </div>
             </div>
-            ${attention && !refusal ? `<p class="change-attention" role="status">${esc(attention)}</p>` : ''}
+            ${attention && !refusal ? `<p class="change-attention" role="status" data-decision="${esc(change.attention?.decision || change.attention?.kind || '')}" data-kind="${esc(change.attention?.kind || '')}"><strong>${esc(attentionLabel)}</strong> — ${esc(attention)}${attentionAction ? ` <span class="change-decision-action">Next: ${esc(attentionAction)}.</span>` : ''}</p>` : ''}
             ${refusal ? `<p class="change-refusal" role="alert">${esc(refusal)}</p>` : ''}
             <div class="change-row">
                 <nui-button><button type="button" data-change-action="preview"${busy}>Open staging preview</button></nui-button>
@@ -406,6 +585,8 @@ class ChangesUI {
             ${diagnosticsBody}
             ${this.error ? `<p class="change-error" role="alert">${esc(this.error)}</p>` : ''}
         `;
+        this._renderIndicator(change);
+        this._renderSidebarBadges();
     }
 }
 

@@ -445,11 +445,25 @@ function createChangeService(options = {}) {
             const message = verified.scope.ok
                 ? `${verified.checks[0].reason} Nothing was promoted.`
                 : `${verified.scope.summary} Apply is blocked until the edit is removed or the change stays inside the agreed scope.`;
-            doc.attention = { kind, message, nextAction: nextActionFor({ state: 'blocked', attention: { kind } })?.label || null };
+            doc.attention = {
+                kind,
+                decision: 'fix-needed',
+                label: kind === 'out-of-scope' ? 'Apply blocked — out-of-scope edit' : 'Apply blocked — check failed',
+                message,
+                action: { kind: 'refine', label: 'Ask for a refinement' },
+                nextAction: nextActionFor({ state: 'blocked', attention: { kind } })?.label || null
+            };
             addMilestone(doc, 'blocked', at, message);
         } else {
             doc.state = 'ready-to-apply';
-            doc.attention = null;
+            doc.attention = {
+                kind: 'preview-ready',
+                decision: 'preview-ready',
+                label: 'Preview ready',
+                message: 'The staged demo is ready to try. Review it, then Apply when you are happy.',
+                action: { kind: 'preview', label: 'Open staging preview' },
+                nextAction: 'Open staging preview, then Apply Change'
+            };
             addMilestone(doc, 'ready-to-apply', at, verified.summary);
         }
         return verified;
@@ -508,7 +522,10 @@ function createChangeService(options = {}) {
             doc.state = 'blocked';
             doc.attention = {
                 kind: 'needs-decision',
+                decision: 'input-needed',
+                label: 'Answer needed',
                 message: 'I could not tell which part of the demo page to change. Ask for a new heading or background colour.',
+                action: { kind: 'refine', label: 'Tell me what to change' },
                 nextAction: 'Tell me what to change on the demo page'
             };
             addMilestone(doc, 'blocked', at, doc.attention.message);
@@ -522,7 +539,14 @@ function createChangeService(options = {}) {
                 if (!(err instanceof ChangeError)) throw err;
                 doc.reported = { outcome: 'failed', summary: err.message, at, revision: doc.revision };
                 doc.state = 'blocked';
-                doc.attention = { kind: 'needs-decision', message: err.message, nextAction: 'Ask for a different change to the demo page' };
+                doc.attention = {
+                    kind: 'needs-decision',
+                    decision: 'input-needed',
+                    label: 'Answer needed',
+                    message: err.message,
+                    action: { kind: 'refine', label: 'Tell me what to change' },
+                    nextAction: 'Ask for a different change to the demo page'
+                };
                 addMilestone(doc, 'blocked', at, err.message);
             }
         }
@@ -565,7 +589,10 @@ function createChangeService(options = {}) {
                 doc.state = 'blocked';
                 doc.attention = {
                     kind: 'needs-decision',
+                    decision: 'input-needed',
+                    label: 'Answer needed',
                     message: 'I could not tell which part of the demo page to change. Ask for a new heading or background colour.',
+                    action: { kind: 'refine', label: 'Tell me what to change' },
                     nextAction: 'Tell me what to change on the demo page'
                 };
                 addMilestone(doc, 'blocked', at, doc.attention.message);
@@ -580,7 +607,14 @@ function createChangeService(options = {}) {
                     if (!(err instanceof ChangeError)) throw err;
                     doc.reported = { outcome: 'failed', summary: err.message, at, revision: doc.revision };
                     doc.state = 'blocked';
-                    doc.attention = { kind: 'needs-decision', message: err.message, nextAction: 'Ask for a different change to the demo page' };
+                    doc.attention = {
+                        kind: 'needs-decision',
+                        decision: 'input-needed',
+                        label: 'Answer needed',
+                        message: err.message,
+                        action: { kind: 'refine', label: 'Tell me what to change' },
+                        nextAction: 'Ask for a different change to the demo page'
+                    };
                     addMilestone(doc, 'blocked', at, err.message);
                 }
             }
@@ -616,7 +650,14 @@ function createChangeService(options = {}) {
                     ? `${verified.checks[0].reason} Nothing was promoted to the live demo.`
                     : `${verified.scope.summary} Apply was stopped so nothing unexpected goes live.`;
                 doc.state = 'blocked';
-                doc.attention = { kind, message, nextAction: nextActionFor({ state: 'blocked', attention: { kind } }).label };
+                doc.attention = {
+                    kind,
+                    decision: 'fix-needed',
+                    label: kind === 'out-of-scope' ? 'Apply blocked — out-of-scope edit' : 'Apply blocked — check failed',
+                    message,
+                    action: { kind: 'refine', label: 'Ask for a refinement' },
+                    nextAction: nextActionFor({ state: 'blocked', attention: { kind } }).label
+                };
                 addMilestone(doc, 'blocked', at, message);
                 addAudit(doc, at, 'apply-refused', by, { kind, reason: message });
                 await saveChange(db, doc, at);
@@ -625,7 +666,7 @@ function createChangeService(options = {}) {
             if (!verified.scope.changed.length) {
                 const message = 'There are no changes to apply yet. Ask for a refinement first.';
                 doc.state = 'blocked';
-                doc.attention = { kind: 'no-changes', message, nextAction: 'Ask for a change to the demo page' };
+                doc.attention = { kind: 'no-changes', decision: 'input-needed', label: 'Nothing to apply yet', message, action: { kind: 'refine', label: 'Ask for a change' }, nextAction: 'Ask for a change to the demo page' };
                 addMilestone(doc, 'blocked', at, message);
                 addAudit(doc, at, 'apply-refused', by, { kind: 'no-changes', reason: message });
                 await saveChange(db, doc, at);
@@ -638,7 +679,7 @@ function createChangeService(options = {}) {
             if (liveHead !== doc.staging.baseCommit || liveDirty) {
                 const message = 'The live demo changed while this change was being prepared, so it was not promoted. Ask for a fresh change.';
                 doc.state = 'blocked';
-                doc.attention = { kind: 'live-changed', message, nextAction: 'Start a fresh change against the current live demo' };
+                doc.attention = { kind: 'live-changed', decision: 'fix-needed', label: 'Live demo changed', message, action: { kind: 'refine', label: 'Ask for a fresh change' }, nextAction: 'Start a fresh change against the current live demo' };
                 addMilestone(doc, 'blocked', at, message);
                 addAudit(doc, at, 'apply-refused', by, { kind: 'live-changed', reason: message });
                 await saveChange(db, doc, at);
@@ -650,7 +691,7 @@ function createChangeService(options = {}) {
             if (!stagedStatus && !git(['rev-list', '--count', `${doc.staging.baseCommit}..HEAD`], worktree).stdout.trim().match(/^[1-9]/)) {
                 const message = 'There are no changes to apply yet. Ask for a refinement first.';
                 doc.state = 'blocked';
-                doc.attention = { kind: 'no-changes', message, nextAction: 'Ask for a change to the demo page' };
+                doc.attention = { kind: 'no-changes', decision: 'input-needed', label: 'Nothing to apply yet', message, action: { kind: 'refine', label: 'Ask for a change' }, nextAction: 'Ask for a change to the demo page' };
                 addMilestone(doc, 'blocked', at, message);
                 await saveChange(db, doc, at);
                 return { applied: false, reason: message, change: toPublicChange(doc) };
@@ -668,7 +709,7 @@ function createChangeService(options = {}) {
                     : 'The live demo did not accept the promotion, so it was rolled back.';
                 doc.state = 'blocked';
                 doc.verified = { ...verified, ok: false, summary: message };
-                doc.attention = { kind: 'check-failed', message, nextAction: 'Fix the problem or ask for another refinement, then try Apply again' };
+                doc.attention = { kind: 'check-failed', decision: 'fix-needed', label: 'Apply blocked — check failed', message, action: { kind: 'refine', label: 'Ask for a refinement' }, nextAction: 'Fix the problem or ask for another refinement, then try Apply again' };
                 addMilestone(doc, 'blocked', at, message);
                 addAudit(doc, at, 'apply-refused', by, { kind: 'live-verification', reason: message });
                 await saveChange(db, doc, at);
@@ -709,7 +750,7 @@ function createChangeService(options = {}) {
             const liveDirty = git(['status', '--porcelain'], repo).stdout.trim();
             if (liveHead !== doc.apply.commit || liveDirty) {
                 const reason = 'The live demo has changed since this change was applied, so it was not reverted automatically.';
-                doc.attention = { kind: 'revert-conflict', message: reason, nextAction: 'Review the live demo before reverting manually' };
+                doc.attention = { kind: 'revert-conflict', decision: 'fix-needed', label: 'Revert needs attention', message: reason, action: { kind: 'preview', label: 'Review the live demo' }, nextAction: 'Review the live demo before reverting manually' };
                 addAudit(doc, at, 'revert-refused', by, { reason });
                 await saveChange(db, doc, at);
                 return { reverted: false, reason, change: toPublicChange(doc) };
@@ -721,7 +762,7 @@ function createChangeService(options = {}) {
             const liveRun = runDemoCheck(repo, doc.diagnostics, at, 'live app after revert');
             if (!restored || !liveRun.ok) {
                 const reason = 'The revert did not restore the previous demo version cleanly.';
-                doc.attention = { kind: 'revert-failed', message: reason, nextAction: 'Inspect the live demo and restore it manually' };
+                doc.attention = { kind: 'revert-failed', decision: 'fix-needed', label: 'Revert needs attention', message: reason, action: { kind: 'preview', label: 'Review the live demo' }, nextAction: 'Inspect the live demo and restore it manually' };
                 addAudit(doc, at, 'revert-failed', by, { reason, revertCommit });
                 await saveChange(db, doc, at);
                 return { reverted: false, reason, change: toPublicChange(doc) };
