@@ -831,8 +831,6 @@ function _toolRunState(opts = {}) {
         currentTool: opts.currentTool || '',
         progressText: '',
         errorCount: 0,
-        boardAction: null,
-        boardKeys: new Set(),
         hostedActions: [],
         hostedKeys: new Set(),
         timer: null
@@ -937,36 +935,46 @@ function _toolRunRenderHead(state) {
     title.appendChild(_toolRunMeta(`${n} tool ${calls}${dur ? ` · ${dur}` : ''}`));
 }
 
+// The strip header carries NO generic ui action (new-tab/preview): those live
+// in the row's lightbox only. A hosted-app action (#58) keeps its explicit
+// Open button once per appInstanceId.
 function _toolRunCollectUi(state, exchange) {
     const action = _resolveToolUiAction(exchange.tool?.ui);
-    if (!action) return;
-    if (action.mode === 'dialog') {
-        const key = action.appInstanceId || action.url;
-        if (state.hostedKeys.has(key)) return;
-        state.hostedKeys.add(key);
-        state.hostedActions.push(action);
-        return;
+    if (!action || action.mode !== 'dialog') return;
+    const key = action.appInstanceId || action.url;
+    if (state.hostedKeys.has(key)) return;
+    state.hostedKeys.add(key);
+    state.hostedActions.push(action);
+}
+
+function _toolRunPreviewCall(exchange) {
+    return exchange?.tool?.name === 'chat_preview_show'
+        && exchange.tool.args && typeof exchange.tool.args === 'object';
+}
+
+// The header's right slot belongs to the preview button: the LAST
+// chat_preview_show call of the strip owns it.
+function _toolRunLastPreviewExchange(state) {
+    for (let i = state.exchanges.length - 1; i >= 0; i--) {
+        if (_toolRunPreviewCall(state.exchanges[i])) return state.exchanges[i];
     }
-    const key = `${action.label}\u0000${action.url}`;
-    if (state.boardKeys.has(key)) return;
-    state.boardKeys.add(key);
-    if (!state.boardAction) state.boardAction = action;
+    return null;
 }
 
 function _toolRunRenderLinks(state) {
     const wrap = state.linksEl;
     if (!wrap) return;
     wrap.replaceChildren();
-    const addButton = (action, extraClass) => {
+    for (const action of state.hostedActions) {
         const holder = document.createElement('span');
         holder.className = 'tool-run-link';
         const btn = document.createElement('nui-button');
         btn.setAttribute('variant', 'ghost');
-        if (extraClass) btn.className = extraClass;
+        btn.className = 'tool-ui-action';
         btn.dataset.mode = action.mode;
         btn.dataset.url = action.url;
         btn.dataset.trusted = String(!!action.trusted);
-        btn.title = action.mode === 'new-tab' ? `${action.label} (new tab)` : action.label;
+        btn.title = action.label;
         const inner = document.createElement('button');
         inner.type = 'button';
         inner.setAttribute('aria-label', action.label);
@@ -985,9 +993,31 @@ function _toolRunRenderLinks(state) {
         });
         holder.appendChild(btn);
         wrap.appendChild(holder);
-    };
-    if (state.boardAction) addButton(state.boardAction, 'tool-run-board');
-    for (const action of state.hostedActions) addButton(action, 'tool-ui-action');
+    }
+    const previewExchange = _toolRunLastPreviewExchange(state);
+    if (previewExchange) {
+        const holder = document.createElement('span');
+        holder.className = 'tool-run-link';
+        const btn = document.createElement('nui-button');
+        btn.setAttribute('variant', 'icon');
+        btn.className = 'tool-run-preview';
+        btn.setAttribute('title', 'Show in preview');
+        const inner = document.createElement('button');
+        inner.type = 'button';
+        inner.setAttribute('aria-label', 'Show in preview');
+        const icon = document.createElement('nui-icon');
+        icon.setAttribute('name', 'article');
+        icon.setAttribute('decorative', '');
+        inner.appendChild(icon);
+        btn.appendChild(inner);
+        btn.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            preview.show(previewExchange.tool.args).catch(err => console.error('[preview] reopen failed:', err));
+        });
+        holder.appendChild(btn);
+        wrap.appendChild(holder);
+    }
     state.el?.classList.toggle('has-links', wrap.childElementCount > 0);
 }
 
@@ -1100,7 +1130,6 @@ function _toolRunRowEl(state, exchange) {
     fill.appendChild(btn);
     row.appendChild(fill);
     inner.addEventListener('click', () => _toolRunOpenLightbox(exchange));
-    _decoratePreviewToolButton(row, exchange.tool?.name, exchange.tool?.args);
     return row;
 }
 
@@ -1384,6 +1413,21 @@ function _toolRunOpenLightbox(exchange) {
         uiInner.onclick = null;
     }
 
+    // The preview control lives once in the strip header; a preview row's
+    // lightbox carries its own Show in preview button instead.
+    const previewWrap = document.getElementById('tool-detail-preview-wrap');
+    const previewInner = document.getElementById('tool-detail-preview')?.querySelector('button');
+    const showPreview = _toolRunPreviewCall(exchange);
+    if (previewWrap) previewWrap.hidden = !showPreview;
+    if (showPreview && previewInner) {
+        previewInner.onclick = () => {
+            host.close('preview');
+            preview.show(exchange.tool.args).catch(err => console.error('[preview] reopen failed:', err));
+        };
+    } else if (previewInner) {
+        previewInner.onclick = null;
+    }
+
     const delInner = document.getElementById('tool-detail-delete')?.querySelector('button');
     if (delInner) {
         delInner.onclick = () => {
@@ -1427,6 +1471,7 @@ function _toolRunRemoveExchange(exchange) {
         return;
     }
     _toolRunRenderHead(state);
+    _toolRunRenderLinks(state);
     _toolRunApplyDefaultOpen(state);
     _toolRunAfterHeightChange(state);
 }
@@ -1747,34 +1792,6 @@ function _openToolUi(action) {
 }
 
 // ============================================
-// Preview tool-call button — "Show in preview" on chat_preview_show rows
-// ============================================
-//
-// When the conversation is reloaded, the tool call (with full content in args)
-// is in the history. This button lets the user reopen the preview from that
-// stored data — no localStorage, no backend, no context bloat. The conversation
-// IS the persistence layer.
-
-function _decoratePreviewToolButton(rowEl, toolName, args) {
-    if (toolName !== 'chat_preview_show') return;
-    if (!args || typeof args !== 'object') return;
-    // Don't double-add if already decorated (re-render safety)
-    if (rowEl.querySelector('.reopen-preview')) return;
-
-    const btn = document.createElement('nui-button');
-    btn.className = 'action-btn reopen-preview';
-    btn.setAttribute('variant', 'icon');
-    btn.setAttribute('title', 'Show in preview');
-    btn.innerHTML = '<button type="button" aria-label="Show in preview"><nui-icon name="article"></nui-icon></button>';
-    btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        // show() is async now (url mode fetches) — don't let a failed re-fetch
-        // become an unhandled rejection.
-        preview.show(args).catch(err => console.error('[preview] reopen failed:', err));
-    });
-    rowEl.appendChild(btn);
-}
-
 // The assistant text attached to a tool exchange renders AFTER the strip.
 function _buildExchangeAssistantElement(exchange) {
     if (!exchange?.assistant || (!exchange.assistant.content && !exchange.assistant.isStreaming)) return null;
