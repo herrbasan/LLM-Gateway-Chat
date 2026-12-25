@@ -1359,6 +1359,36 @@ nui-code pre {
     font-size: 0.8125rem;
 }
 
+/* Delegated VS Code work (agent-tasks): compact per-conversation strip at the
+   top of the chat pane. Binding is the CURRENT conversation only — chat.js
+   hides it for every other chat. */
+#agent-task-indicator {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0.5rem 1rem 0;
+    padding: 0.25rem 0.625rem;
+    background: var(--color-base);
+    border: thin solid var(--border-shade2);
+    border-left: 0.2rem solid var(--nui-accent, var(--text-color));
+    border-radius: 0.2rem;
+    font-size: 0.75rem;
+    color: var(--text-color);
+}
+
+#agent-task-indicator[hidden] {
+    display: none;
+}
+
+#agent-task-indicator[data-state='waiting-input'] {
+    border-left-color: #d97706;
+}
+
+#agent-task-indicator[data-state='stalled'] {
+    border-left-color: var(--color-danger, #d32f2f);
+    opacity: 0.85;
+}
+
 .voice-status[hidden] {
     display: none;
 }

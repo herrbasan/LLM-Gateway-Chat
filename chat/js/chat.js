@@ -369,6 +369,9 @@ function attachRunnerEvents(chatId) {
             });
             if (snap.lastRun?.context) updateOverallContext(snap.lastRun.context);
             _stashContextReport(chatId, { history: snap.contextHistory || [], retirements: snap.meta?.retirements || {} });
+            // Delegated VS Code work (agent-tasks): the snapshot is the initial
+            // and reconnect-authoritative reading — live flips ride agent.task.
+            renderAgentTaskIndicator(chatId, snap.agentTasks || null);
             // Authoritative run state — covers a run that started before attach.
             view.running = !!snap.running;
             if (snap.running) _showActivity('Working…');
@@ -388,6 +391,7 @@ function attachRunnerEvents(chatId) {
         'run.status'(d) { _runnerStatus(chatId, d); },
         'chat.progress'(d) { _runnerChatProgress(chatId, d); },
         'change.updated'(d) { changesUI.onChangeEvent(chatId, d); },
+        'agent.task'(d) { _runnerAgentTask(chatId, d); },
         'run.state'(d) {
             const view = runnerViews.get(chatId);
             if (view) view.running = !!d.running;
@@ -412,6 +416,42 @@ function attachRunnerEvents(chatId) {
             }
         }
     });
+}
+
+// ---- delegated VS Code work indicator (agent-tasks) ----
+// Per-conversation, bound to the CURRENT chat only. State arrives from the
+// attach snapshot (snap.agentTasks) and live `agent.task` broadcasts; the map
+// keeps every chat's last reading so switching back restores it without a
+// fetch. No polling — the runner/SSE push is the freshness channel.
+const AGENT_TASK_INDICATORS = new Map(); // chatId → { count, state } | null
+const AGENT_TASK_STATE_LABELS = {
+    'waiting-input': 'waiting for input',
+    'stalled': 'stalled — no progress',
+    'running': 'running'
+};
+
+function _runnerAgentTask(chatId, summary) {
+    if (typeof summary?.count !== 'number' || !summary.count) {
+        renderAgentTaskIndicator(chatId, null);
+        return;
+    }
+    renderAgentTaskIndicator(chatId, summary);
+}
+
+function renderAgentTaskIndicator(chatId, summary) {
+    AGENT_TASK_INDICATORS.set(chatId, summary || null);
+    const el = document.getElementById('agent-task-indicator');
+    if (!el) return;
+    if (chatId !== currentChatId || !summary || !summary.count) {
+        el.hidden = true;
+        return;
+    }
+    const label = AGENT_TASK_STATE_LABELS[summary.state] || summary.state || 'running';
+    el.textContent = `${summary.count} delegated · ${label}`;
+    el.dataset.state = summary.state || 'running';
+    el.title = `Background VS Code work delegated from this conversation: ${summary.count} task(s), ${label}. They report back here when the turn ends.`;
+    el.setAttribute('aria-label', el.title);
+    el.hidden = false;
 }
 
 function _runnerAppEvent(chatId, event) {
@@ -5531,6 +5571,9 @@ async function startNewChat() {
     preview.setSession(DRAFT_CHAT_ID);
     hostedApps.reset();
     hostedApps.setConversation(DRAFT_CHAT_ID);
+    // A brand-new draft has no delegations — hide the indicator (its map entry
+    // would belong to whatever chat the user came from).
+    renderAgentTaskIndicator(DRAFT_CHAT_ID, null);
 
     // Toggle: show the draft, hide others
     for (const [id, container] of chatContainers.entries()) {
@@ -5813,6 +5856,9 @@ async function switchChat(targetChatId) {
     preview.setSession(targetChatId);
     hostedApps.reset();
     hostedApps.setConversation(currentChatId);
+    // Delegated-work indicator belongs to the incoming conversation: restore
+    // its last reading from the map (a live agent.task or snapshot refreshes it).
+    renderAgentTaskIndicator(targetChatId, AGENT_TASK_INDICATORS.get(targetChatId) || null);
 
     // 1. Get or create the container for this chat (creates DOM node if first time)
     const targetContainer = getOrCreateContainer(targetChatId);
@@ -7272,8 +7318,8 @@ async function showAdminUI() {
                             <nui-input><input type="text" name="displayName" value="${isEdit ? targetUser.displayName : ''}"></nui-input>
                         </nui-input-group>
                         <nui-input-group>
-                            <label>DB Path (e.g. server/data/my_db)</label>
-                            <nui-input><input type="text" name="dbPath" required value="${isEdit ? targetUser.dbPath : ''}"></nui-input>
+                            <label>Database name (blank = auto, <code>chat_&lt;username&gt;</code>)</label>
+                            <nui-input><input type="text" name="dbPath" placeholder="auto" value="${isEdit ? targetUser.dbPath : ''}"></nui-input>
                         </nui-input-group>
                         <nui-input-group>
                             <label>Rights</label>
@@ -7305,7 +7351,7 @@ async function showAdminUI() {
                     const fd = new FormData(form);
                     const payload = {
                         displayName: fd.get('displayName'),
-                        dbPath: fd.get('dbPath'),
+                        dbPath: fd.get('dbPath')?.trim() || undefined,
                         rights: {
                             login: fd.get('right_login') === 'on',
                             read: true,
@@ -7319,17 +7365,16 @@ async function showAdminUI() {
                     try {
                         if (isEdit) {
                             await backendClient.adminUpdateUser(id, payload);
-                            nui.components.toast?.success?.('User updated');
                         } else {
                             payload.username = fd.get('username');
                             await backendClient.adminCreateUser(payload);
-                            nui.components.toast?.success?.('User created');
                         }
-                        
-                        // Close sub-dialog
-                        const cancelBtn = subDialog.dialog.querySelector('button[value="cancel"]');
-                        if (cancelBtn) cancelBtn.click();
-                        
+
+                        // Close first so the admin sees the result in the table,
+                        // then refresh it. `close()` is the native <dialog> API;
+                        // the old path clicked a button by attribute value, which
+                        // nui does not render, so the dialog stayed open.
+                        subDialog.dialog.close('saved');
                         await refreshTable();
                     } catch (err) {
                         nui.components.dialog.alert('Error', err.message);
