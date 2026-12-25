@@ -331,7 +331,7 @@ function attachRunnerEvents(chatId) {
     if (runnerViews.has(chatId)) return; // idempotent — background chats keep their stream
 
     const container = getOrCreateContainer(chatId);
-    const view = { es: null, running: false, scrollToBottomOnRender: true, streaming: { exchangeId: null, el: null, content: '', reasoningContent: '', toolBubbles: new Map(), phase: 'Working…', phaseStart: 0, tickTimer: null } };
+    const view = { es: null, running: false, scrollToBottomOnRender: true, streaming: { exchangeId: null, el: null, content: '', reasoningContent: '', toolBubbles: new Map(), toolRun: null, phase: 'Working…', phaseStart: 0, tickTimer: null } };
     runnerViews.set(chatId, view);
 
     view.es = runnerClient.attach(chatId, {
@@ -656,6 +656,9 @@ function _runnerRunEnd(chatId, d) {
     // chain (a queued follow-up re-fires run.start, which re-sets the flag).
     const chainDone = d.finishReason !== 'tool_calls';
     if (view && chainDone) view.running = false;
+    // One strip per turn: the turn's tool phase ends when the chain drains
+    // (a tool_calls hop keeps it open for the next hop's tools).
+    if (chainDone) _toolRunFinalizeLive(chatId);
     if (d.finishReason === 'aborted' && s.el) {
         showError(s.el, 'Stopped');
         forceFinalizeMarkdownStream(s.el, s.content, s.reasoningContent);
@@ -700,6 +703,7 @@ function _runnerRunEnd(chatId, d) {
 function _dropView(chatId) {
     const v = runnerViews.get(chatId);
     if (v?.streaming?.tickTimer) clearInterval(v.streaming.tickTimer);
+    if (v?.streaming?.toolRun) _toolRunStopTimer(v.streaming.toolRun);
     if (v?.es) { try { v.es.close(); } catch {} }
     runnerViews.delete(chatId);
     return v;
@@ -784,10 +788,366 @@ function _runnerResumeInflight(chatId, inFlight) {
     updateSendButton();
 }
 
-// Tool rendering — the runner executes tools server-side and broadcasts
-// tool.start / tool.end. The view renders a bubble per tool call; the follow-up
-// assistant (post-tool) keys to the LAST tool exchange, matching
-// messagesToExchanges grouping. Delete/edit/regenerate are a later follow-up.
+// ============================================
+// Tool-run strip — one collapsed line per turn's tool phase
+// ============================================
+// Spec: documentation/Workshop/chat-tool-run-strip-spec.md. Consecutive tool
+// exchanges of ONE turn form one strip (a single virtual-scroller slot); the
+// turn's assistant text renders AFTER it. Rows open one reused nui-dialog
+// (#tool-detail); model- and tool-authored text enters via textContent only.
+
+const toolRunByExchange = new WeakMap();
+let toolDetailExchange = null;
+
+function _toolRunFormatDuration(ms) {
+    if (typeof ms !== 'number' || !isFinite(ms) || ms < 0) return '';
+    return ms < 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`;
+}
+
+function _toolRunAssistantTimestamp(exchange) {
+    const vers = exchange?.assistant?.versions || [];
+    const cur = vers[exchange?.assistant?.currentVersion || 0];
+    return typeof cur?.timestamp === 'number' ? cur.timestamp : null;
+}
+
+function _toolRunDisplayName(exchange) {
+    return formatToolDisplayName(exchange?.tool?.name || 'unknown', exchange?.tool?.args);
+}
+
+function _toolRunState(opts = {}) {
+    return {
+        el: null,
+        detailsEl: null,
+        leadEl: null,
+        titleEl: null,
+        linksEl: null,
+        bodyEl: null,
+        exchanges: [],
+        rows: new Map(),
+        open: null,             // user override; null → default (error opens)
+        running: !!opts.running,
+        startTime: typeof opts.startTime === 'number' ? opts.startTime : Date.now(),
+        durationMs: typeof opts.durationMs === 'number' ? opts.durationMs : null,
+        currentTool: opts.currentTool || '',
+        progressText: '',
+        errorCount: 0,
+        boardAction: null,
+        boardKeys: new Set(),
+        hostedActions: [],
+        hostedKeys: new Set(),
+        timer: null
+    };
+}
+
+function _toolRunAfterHeightChange(state) {
+    const el = state?.el;
+    if (!el?.isConnected) return;
+    const container = el.closest('.conversation-container');
+    if (!container) return;
+    _vsRecalculate(container);
+    repinIfStuck(container);
+}
+
+function _toolRunStopTimer(state) {
+    if (state?.timer) { clearInterval(state.timer); state.timer = null; }
+}
+
+function _toolRunStartTimer(state) {
+    _toolRunStopTimer(state);
+    if (!state.running) return;
+    state.timer = setInterval(() => {
+        if (state.el && state.el._toolRunRemoved) { _toolRunStopTimer(state); return; }
+        _toolRunRenderHead(state);
+    }, 1000);
+}
+
+function _toolRunElapsedMs(state) {
+    if (state.running) return Math.max(0, Date.now() - state.startTime);
+    return state.durationMs;
+}
+
+function _toolRunRecount(state) {
+    state.errorCount = state.exchanges.filter(ex => ex.tool?.status === 'error').length;
+    state.el?.classList.toggle('err', state.errorCount > 0);
+}
+
+// Expand/collapse default: running = collapsed, done = collapsed, error = open.
+// A user toggle (state.open) wins until the strip is rebuilt.
+function _toolRunApplyDefaultOpen(state) {
+    const details = state.detailsEl;
+    if (!details) return false;
+    const want = state.open !== null ? state.open : state.errorCount > 0;
+    if (details.open === want) return false;
+    details.open = want;
+    return true;
+}
+
+function _toolRunMeta(text) {
+    const span = document.createElement('span');
+    span.className = 'tool-run-meta';
+    span.textContent = text;
+    return span;
+}
+
+function _toolRunRenderHead(state) {
+    const lead = state.leadEl;
+    const title = state.titleEl;
+    if (!lead || !title) return;
+    lead.replaceChildren();
+    title.replaceChildren();
+
+    if (state.running) {
+        const busy = document.createElement('nui-progress');
+        busy.setAttribute('type', 'circular-busy');
+        busy.setAttribute('size', '1.1rem');
+        lead.appendChild(busy);
+    } else {
+        const chev = document.createElement('span');
+        chev.className = 'tool-run-chev';
+        const icon = document.createElement('nui-icon');
+        icon.setAttribute('name', 'chevron_right');
+        icon.setAttribute('decorative', '');
+        chev.appendChild(icon);
+        lead.appendChild(chev);
+    }
+
+    const n = state.exchanges.length;
+    const calls = n === 1 ? 'call' : 'calls';
+    const dur = _toolRunFormatDuration(_toolRunElapsedMs(state));
+    if (state.running) {
+        if (state.currentTool) {
+            const live = document.createElement('span');
+            live.className = 'tool-run-live';
+            live.textContent = state.currentTool;
+            title.appendChild(live);
+        }
+        title.appendChild(_toolRunMeta(` · ${n} ${calls} · ${dur}`));
+        if (state.progressText) title.appendChild(_toolRunMeta(` · ${state.progressText}`));
+        return;
+    }
+    if (state.errorCount > 0) {
+        title.appendChild(_toolRunMeta(`${n} tool ${calls} · `));
+        const badge = document.createElement('nui-badge');
+        badge.setAttribute('variant', 'danger');
+        badge.textContent = `${state.errorCount} failed`;
+        title.appendChild(badge);
+        if (dur) title.appendChild(_toolRunMeta(` · ${dur}`));
+        return;
+    }
+    title.appendChild(_toolRunMeta(`${n} tool ${calls}${dur ? ` · ${dur}` : ''}`));
+}
+
+function _toolRunCollectUi(state, exchange) {
+    const action = _resolveToolUiAction(exchange.tool?.ui);
+    if (!action) return;
+    if (action.mode === 'dialog') {
+        const key = action.appInstanceId || action.url;
+        if (state.hostedKeys.has(key)) return;
+        state.hostedKeys.add(key);
+        state.hostedActions.push(action);
+        return;
+    }
+    const key = `${action.label}\u0000${action.url}`;
+    if (state.boardKeys.has(key)) return;
+    state.boardKeys.add(key);
+    if (!state.boardAction) state.boardAction = action;
+}
+
+function _toolRunRenderLinks(state) {
+    const wrap = state.linksEl;
+    if (!wrap) return;
+    wrap.replaceChildren();
+    const addButton = (action, extraClass) => {
+        const holder = document.createElement('span');
+        holder.className = 'tool-run-link';
+        const btn = document.createElement('nui-button');
+        btn.setAttribute('variant', 'ghost');
+        if (extraClass) btn.className = extraClass;
+        btn.dataset.mode = action.mode;
+        btn.dataset.url = action.url;
+        btn.dataset.trusted = String(!!action.trusted);
+        btn.title = action.mode === 'new-tab' ? `${action.label} (new tab)` : action.label;
+        const inner = document.createElement('button');
+        inner.type = 'button';
+        inner.setAttribute('aria-label', action.label);
+        const icon = document.createElement('nui-icon');
+        icon.setAttribute('name', 'open_in_full');
+        icon.setAttribute('decorative', '');
+        const label = document.createElement('span');
+        label.className = 'tool-run-link-label';
+        label.textContent = action.label;
+        inner.append(icon, label);
+        btn.appendChild(inner);
+        btn.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            _openToolUi(action);
+        });
+        holder.appendChild(btn);
+        wrap.appendChild(holder);
+    };
+    if (state.boardAction) addButton(state.boardAction, 'tool-run-board');
+    for (const action of state.hostedActions) addButton(action, 'tool-ui-action');
+    state.el?.classList.toggle('has-links', wrap.childElementCount > 0);
+}
+
+function _toolRunBuildDom(state) {
+    const el = document.createElement('div');
+    el.className = 'chat-message tool tool-run';
+
+    const accordion = document.createElement('nui-accordion');
+    accordion.setAttribute('no-animation', '');
+    accordion.className = 'nui-accordion-clean';
+
+    const details = document.createElement('details');
+    details.className = 'tool-run-details';
+
+    const summary = document.createElement('summary');
+    summary.className = 'tool-run-head';
+    const lead = document.createElement('span');
+    lead.className = 'tool-run-lead';
+    const title = document.createElement('span');
+    title.className = 'tool-run-title';
+    summary.append(lead, title);
+
+    const body = document.createElement('div');
+    body.className = 'tool-run-body';
+
+    details.append(summary, body);
+    accordion.appendChild(details);
+
+    const links = document.createElement('div');
+    links.className = 'tool-run-links';
+
+    el.append(accordion, links);
+    state.el = el;
+    state.detailsEl = details;
+    state.leadEl = lead;
+    state.titleEl = title;
+    state.bodyEl = body;
+    state.linksEl = links;
+
+    // The native summary toggle runs after the click handler, so record the
+    // user's choice from the inverted current state; the height change settles
+    // on the next task.
+    summary.addEventListener('click', () => {
+        state.open = !details.open;
+        setTimeout(() => _toolRunAfterHeightChange(state), 0);
+    });
+
+    return el;
+}
+
+function _toolRunRowEl(state, exchange) {
+    const status = exchange.tool?.status || 'success';
+    const pending = status === 'pending';
+    const failed = status === 'error';
+    const name = _toolRunDisplayName(exchange);
+
+    const row = document.createElement('div');
+    row.className = 'tool-run-row';
+    row.dataset.exchangeId = exchange.id;
+    row.dataset.toolName = exchange.tool?.name || '';
+
+    const fill = document.createElement('nui-button-container');
+    fill.className = 'fill';
+    const btn = document.createElement('nui-button');
+    btn.setAttribute('variant', 'ghost');
+    const inner = document.createElement('button');
+    inner.type = 'button';
+    inner.setAttribute('aria-label', `${name} — show details`);
+
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'tool-run-row-icon';
+    if (pending) {
+        const busy = document.createElement('nui-progress');
+        busy.setAttribute('type', 'circular-busy');
+        busy.setAttribute('size', '0.9rem');
+        iconWrap.appendChild(busy);
+    } else {
+        const icon = document.createElement('nui-icon');
+        icon.setAttribute('name', 'extension');
+        icon.setAttribute('decorative', '');
+        iconWrap.appendChild(icon);
+    }
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'tool-run-row-name';
+    nameEl.textContent = name;
+    inner.append(iconWrap, nameEl);
+
+    if (pending && exchange.tool?.progress) {
+        const progress = document.createElement('span');
+        progress.className = 'tool-run-row-progress';
+        progress.textContent = ` · ${exchange.tool.progress}`;
+        inner.appendChild(progress);
+    }
+    if (failed) {
+        const badge = document.createElement('nui-badge');
+        badge.setAttribute('variant', 'danger');
+        badge.textContent = 'Failed';
+        inner.appendChild(badge);
+    }
+    const dur = _toolRunFormatDuration(exchange.tool?.durationMs);
+    if (!pending && dur) {
+        const meta = document.createElement('span');
+        meta.className = 'tool-run-row-meta';
+        meta.textContent = dur;
+        inner.appendChild(meta);
+    }
+
+    btn.appendChild(inner);
+    fill.appendChild(btn);
+    row.appendChild(fill);
+    inner.addEventListener('click', () => _toolRunOpenLightbox(exchange));
+    _decoratePreviewToolButton(row, exchange.tool?.name, exchange.tool?.args);
+    return row;
+}
+
+function _toolRunAddRow(state, exchange) {
+    if (!exchange || state.rows.has(exchange.id)) return;
+    state.exchanges.push(exchange);
+    toolRunByExchange.set(exchange, state);
+    const row = _toolRunRowEl(state, exchange);
+    state.rows.set(exchange.id, row);
+    state.bodyEl?.appendChild(row);
+    _toolRunCollectUi(state, exchange);
+}
+
+function _toolRunRefreshRow(state, exchange) {
+    const old = state.rows.get(exchange.id);
+    if (!old) return;
+    const row = _toolRunRowEl(state, exchange);
+    old.replaceWith(row);
+    state.rows.set(exchange.id, row);
+    // tool.end is when the ui action arrives (tool.start carries none).
+    _toolRunCollectUi(state, exchange);
+}
+
+// Live strip: created on the first tool.start of a turn, reused by later tool
+// calls in the same turn (across tool_calls hops).
+function _toolRunEnsureLive(chatId, s, container) {
+    if (s.toolRun) return s.toolRun;
+    const state = _toolRunState({ running: true, startTime: Date.now() });
+    _toolRunBuildDom(state);
+    _toolRunRenderHead(state);
+    _vsAppendMessage(container, state.el);
+    _toolRunStartTimer(state);
+    s.toolRun = state;
+    return state;
+}
+
+function _toolRunNewExchange(name, args) {
+    return {
+        id: 'ex_' + (Date.now() + Math.random()),
+        timestamp: Date.now(),
+        type: 'tool',
+        _toolMsgId: null,
+        tool: { name: name || 'unknown', args: args || {}, status: 'pending', content: '', images: [] },
+        user: { role: 'user', content: '', attachments: [] },
+        assistant: { role: 'assistant', content: '', versions: [], currentVersion: 0, isStreaming: false, isComplete: false }
+    };
+}
 
 function _runnerToolStart(chatId, d) {
     const conv = activeConversations.get(chatId);
@@ -795,33 +1155,29 @@ function _runnerToolStart(chatId, d) {
     const s = _runnerStreaming(chatId);
     if (!conv) return;
 
-    const exchange = {
-        id: 'ex_' + (Date.now() + Math.random()),
-        timestamp: Date.now(),
-        type: 'tool',
-        _toolMsgId: null,
-        tool: { name: d.name || 'unknown', args: d.args || {}, status: 'pending', content: '', images: [] },
-        user: { role: 'user', content: '', attachments: [] },
-        assistant: { role: 'assistant', content: '', versions: [], currentVersion: 0, isStreaming: false, isComplete: false }
-    };
+    const exchange = _toolRunNewExchange(d.name, d.args);
     conv.exchanges.push(exchange);
 
-    const el = _runnerToolBubble(d.name, d.args);
-    el.dataset.exchangeId = exchange.id;
-    el.dataset.mcpToolName = d.name || '';
-    _vsAppendMessage(container, el);
+    const state = _toolRunEnsureLive(chatId, s, container);
+    state.currentTool = formatToolDisplayName(d.name || 'unknown', d.args);
+    state.progressText = '';
+    _toolRunAddRow(state, exchange);
+    _toolRunRecount(state);
+    _toolRunRenderHead(state);
+    _toolRunRenderLinks(state);
+    _toolRunAfterHeightChange(state);
     scrollToBottom(container);
 
     // chat_preview_show's EFFECT is client-side (the server only validates):
     // open the preview as the tool runs — no click needed. The reopen button
-    // on the bubble remains for history reloads.
+    // on the row remains for history reloads.
     if (d.name === 'chat_preview_show' && d.args) {
         // sessionId, not "whatever is on screen": a run in a background chat
         // records its preview in that chat's own session.
         preview.show(d.args, { sessionId: chatId }).catch(err => console.error('[preview] auto-open failed:', err));
     }
 
-    s.toolBubbles.set(d.toolCallId, { el, exchange });
+    s.toolBubbles.set(d.toolCallId, { exchange, startedAt: Date.now() });
     _setActivityPhase('Running tool…');
     if (_isAssistantTurn(chatId)) {
         assistantToolLogAdd(d.name, 'running…');
@@ -831,41 +1187,85 @@ function _runnerToolStart(chatId, d) {
 
 // tool.progress — live MCP progress notifications (notifications/progress
 // relayed by the runner while a tool runs; forge tools emit these via
-// ctx.progress throughout their execution). Rendered as the tool bubble's
-// live status line: "message · 42%". Ephemeral — tool.end clears it.
+// ctx.progress throughout their execution). Rendered on the running row and in
+// the strip header: "message · 42%". Ephemeral — tool.end clears it.
 function _runnerToolProgress(chatId, d) {
     const s = _runnerStreaming(chatId);
     const entry = s.toolBubbles.get(d.toolCallId);
-    if (!entry || !entry.el.isConnected) return;
-    let line = entry.el.querySelector('.tool-progress-line');
-    if (!line) {
-        line = document.createElement('div');
-        line.className = 'tool-progress-line chat-progress-line';
-        const notif = entry.el.querySelector('.tool-notifications');
-        if (notif) notif.replaceChildren(line);
-    }
+    if (!entry) return;
+    const state = s.toolRun || toolRunByExchange.get(entry.exchange);
+    if (!state) return;
     const pct = (typeof d.progress === 'number' && typeof d.total === 'number' && d.total > 0)
         ? ` · ${Math.round((d.progress / d.total) * 100)}%` : '';
-    line.textContent = `${d.message || 'working'}${pct}`;
+    const text = `${d.message || 'working'}${pct}`;
+    entry.exchange.tool.progress = text;
+    const row = state.rows.get(entry.exchange.id);
+    let line = row?.querySelector('.tool-run-row-progress');
+    if (row && !line) {
+        line = document.createElement('span');
+        line.className = 'tool-run-row-progress';
+        row.querySelector('button')?.appendChild(line);
+    }
+    if (line) line.textContent = ` · ${text}`;
+    state.progressText = text;
+    _toolRunRenderHead(state);
 }
 
 function _runnerToolEnd(chatId, d) {
     const s = _runnerStreaming(chatId);
-    const entry = s.toolBubbles.get(d.toolCallId);
-    if (!entry) return;
-
-    const { el, exchange } = entry;
-    entry.progressEl?.remove(); // chat.progress lines are ephemeral — tool.end replaces them
     const status = d.status === 'error' ? 'error' : 'success';
+    const entry = s.toolBubbles.get(d.toolCallId);
+
+    // Attach mid-run: tool.end can arrive without its tool.start (the call was
+    // in flight when the snapshot landed). Render the finished row in the
+    // current strip instead of dropping it.
+    if (!entry) {
+        const conv = activeConversations.get(chatId);
+        if (!conv) return;
+        const container = getOrCreateContainer(chatId);
+        const state = _toolRunEnsureLive(chatId, s, container);
+        const exchange = _toolRunNewExchange(d.name, d.args);
+        exchange.tool.status = status;
+        exchange.tool.content = d.resultMessage || '';
+        exchange.tool.images = d.resultImages || [];
+        exchange.tool.ui = d.ui || null;
+        exchange._toolMsgId = d.toolMessageId || null;
+        conv.exchanges.push(exchange);
+        s.exchangeId = exchange.id;
+        _toolRunAddRow(state, exchange);
+        _toolRunRecount(state);
+        _toolRunRenderHead(state);
+        _toolRunRenderLinks(state);
+        _toolRunApplyDefaultOpen(state);
+        _toolRunAfterHeightChange(state);
+        if (_isAssistantTurn(chatId)) {
+            assistantToolLogUpdate(d.name, status === 'error' ? 'failed' : 'done');
+            assistant.setActivity('');
+        }
+        return;
+    }
+
+    const { exchange, startedAt } = entry;
     exchange.tool.status = status;
     exchange.tool.content = d.resultMessage || '';
     exchange.tool.images = d.resultImages || [];
     exchange.tool.ui = d.ui || null;
+    exchange.tool.durationMs = Math.max(0, Date.now() - (startedAt || Date.now()));
+    delete exchange.tool.progress;
     exchange._toolMsgId = d.toolMessageId || null;
     // The follow-up assistant (post-tool) keys to this tool exchange.
     s.exchangeId = exchange.id;
 
-    _runnerFinalizeTool(el, status, d.resultMessage || '', d.resultImages || [], d.ui || null);
+    const state = s.toolRun || toolRunByExchange.get(exchange);
+    if (state) {
+        state.progressText = '';
+        _toolRunRefreshRow(state, exchange);
+        _toolRunRecount(state);
+        _toolRunRenderHead(state);
+        _toolRunRenderLinks(state);
+        _toolRunApplyDefaultOpen(state);
+        _toolRunAfterHeightChange(state);
+    }
     s.toolBubbles.delete(d.toolCallId);
     if (_isAssistantTurn(chatId)) {
         assistantToolLogUpdate(d.name, status === 'error' ? 'failed' : 'done');
@@ -873,81 +1273,162 @@ function _runnerToolEnd(chatId, d) {
     }
 }
 
-// Model- and tool-authored values are text or DOM properties, never markup (#48).
-function _setToolBubbleText(el, name, args) {
-    el.querySelector('.tool-title').textContent = formatToolDisplayName(name, args);
-    el.querySelector('.tool-args').textContent = jsonStringifyForDisplay(args);
-}
-
-function _setToolImages(el, images) {
-    const imagesDiv = el.querySelector('.tool-images');
-    imagesDiv.replaceChildren();
-    imagesDiv.style.display = images?.length ? 'block' : 'none';
-    if (!images?.length) return;
-    const container = document.createElement('div');
-    container.className = 'tool-images-container';
-    for (const src of images) {
-        const img = document.createElement('img');
-        img.className = 'tool-image';
-        img.src = src;
-        container.appendChild(img);
+// Chain finished (final run.end): the live strip becomes a done/error strip.
+function _toolRunFinalizeLive(chatId) {
+    const s = runnerViews.get(chatId)?.streaming;
+    const state = s?.toolRun;
+    if (!state) return;
+    s.toolRun = null;
+    _toolRunStopTimer(state);
+    if (state.running) {
+        state.running = false;
+        state.durationMs = Math.max(0, Date.now() - state.startTime);
     }
-    imagesDiv.appendChild(container);
+    state.currentTool = '';
+    state.progressText = '';
+    _toolRunRecount(state);
+    _toolRunRenderHead(state);
+    _toolRunApplyDefaultOpen(state);
+    _toolRunAfterHeightChange(state);
 }
 
-// Build a tool bubble in "Running" state (matches the retired handleToolExecution
-// markup). The delete button is deferred to the delete/edit follow-up.
-function _runnerToolBubble(name, args) {
-    const el = document.createElement('div');
-    el.className = 'chat-message tool';
-    el.innerHTML = `
-        <div class="tool-bubble">
-            <div class="message-header tool-header">
-                <nui-icon name="extension"></nui-icon>
-                <strong class="tool-title"></strong>
-                <nui-badge variant="primary" class="tool-status">Running</nui-badge>
-            </div>
-            <div class="tool-notifications" style="display: block;">
-                <span class="tool-spinner"></span> Running…
-            </div>
-            <div class="tool-images" style="display: none;"></div>
-            <div class="message-content tool-payload" style="display: none;">
-                <div class="tool-section-title">Arguments</div>
-                <div class="tool-args"></div>
-                <div class="tool-section-title">Execution Result</div>
-                <div class="tool-result"></div>
-            </div>
-        </div>
-    `;
-    _setToolBubbleText(el, name, args);
-    el.querySelector('.message-header').addEventListener('click', (e) => {
-        if (e.target.tagName.toLowerCase() === 'button' || e.target.closest('button')) return;
-        const payloadBox = el.querySelector('.tool-payload');
-        payloadBox.style.display = payloadBox.style.display === 'none' ? 'block' : 'none';
+// History: consecutive type:'tool' exchanges of one turn → one strip element.
+function _buildToolRunStripEl(exchanges, opts = {}) {
+    const first = exchanges[0];
+    const last = exchanges[exchanges.length - 1];
+    const running = exchanges.some(ex => ex.tool?.status === 'pending');
+    const endTs = _toolRunAssistantTimestamp(last) || last?.timestamp;
+    const durationMs = (!running && typeof first?.timestamp === 'number' && typeof endTs === 'number')
+        ? Math.max(0, endTs - first.timestamp) : null;
+    const state = _toolRunState({
+        running,
+        startTime: typeof last?.timestamp === 'number' ? last.timestamp : Date.now(),
+        durationMs,
+        currentTool: running ? _toolRunDisplayName(last) : ''
     });
-    _decoratePreviewToolButton(el, name, args);
-    return el;
+    _toolRunBuildDom(state);
+    let prevTs = opts.prevTimestamp;
+    for (const ex of exchanges) {
+        if (typeof ex.tool.durationMs !== 'number'
+            && typeof prevTs === 'number' && typeof ex.timestamp === 'number' && ex.timestamp >= prevTs) {
+            ex.tool.durationMs = ex.timestamp - prevTs;
+        }
+        prevTs = ex.timestamp;
+        _toolRunAddRow(state, ex);
+    }
+    _toolRunRecount(state);
+    _toolRunRenderHead(state);
+    _toolRunRenderLinks(state);
+    _toolRunApplyDefaultOpen(state);
+    if (running) _toolRunStartTimer(state);
+    return state.el;
 }
 
-function _runnerFinalizeTool(el, status, result, images, ui = null) {
-    const isError = status === 'error';
-    el.querySelector('.tool-status').setAttribute('variant', isError ? 'danger' : 'success');
-    el.querySelector('.tool-status').innerHTML = isError ? 'Failed' : 'Success';
-    el.querySelector('.tool-notifications').style.display = 'none';
-    // textContent (not innerHTML) — tool content can contain arbitrary markup
-    const resultEl = el.querySelector('.tool-result');
-    resultEl.innerHTML = isError ? '<strong>Error:</strong> ' : '<strong>Result:</strong><br>';
-    resultEl.appendChild(document.createTextNode(result || ''));
-    if (isError) {
-        const notif = el.querySelector('.tool-notifications');
-        notif.style.display = 'block';
-        notif.innerHTML = '<span class="tool-error-text"></span> <span class="tool-error-hint">— click for details</span>';
-        notif.querySelector('.tool-error-text').textContent = toolErrorSummary(result || '');
+// ---- Lightbox (one reused nui-dialog, #tool-detail in chat/index.html) ----
+
+function _toolRunCodeBlock(text) {
+    const codeEl = document.createElement('nui-code');
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    code.textContent = text;
+    pre.appendChild(code);
+    codeEl.appendChild(pre);
+    return codeEl;
+}
+
+function _toolRunOpenLightbox(exchange) {
+    const host = document.getElementById('tool-detail');
+    if (!host) throw new Error('tool-detail dialog missing from chat/index.html');
+    toolDetailExchange = exchange;
+
+    const status = exchange.tool?.status || 'success';
+    const failed = status === 'error';
+    const pending = status === 'pending';
+
+    document.getElementById('tool-detail-title').textContent = _toolRunDisplayName(exchange);
+    const badge = document.getElementById('tool-detail-badge');
+    badge.setAttribute('variant', failed ? 'danger' : pending ? 'primary' : 'success');
+    badge.textContent = failed ? 'Failed' : pending ? 'Running' : 'Success';
+
+    document.getElementById('tool-detail-args').replaceChildren(
+        _toolRunCodeBlock(jsonStringifyForDisplay(exchange.tool?.args ?? {}))
+    );
+    const content = exchange.tool?.content || '';
+    document.getElementById('tool-detail-result').replaceChildren(
+        _toolRunCodeBlock(content || (pending ? 'Running…' : ''))
+    );
+    document.getElementById('tool-detail-result-wrap').classList.toggle('tool-detail-error', failed);
+
+    const imgs = exchange.tool?.images || [];
+    const images = document.getElementById('tool-detail-images');
+    images.replaceChildren();
+    for (const src of imgs) {
+        const img = document.createElement('img');
+        img.src = src;
+        images.appendChild(img);
     }
-    if (images && images.length > 0) {
-        _setToolImages(el, images);
+    document.getElementById('tool-detail-images-wrap').hidden = imgs.length === 0;
+
+    const action = _resolveToolUiAction(exchange.tool?.ui);
+    const uiWrap = document.getElementById('tool-detail-ui-wrap');
+    const uiBtn = document.getElementById('tool-detail-ui');
+    const uiInner = uiBtn?.querySelector('button');
+    // Hosted-app (dialog) actions keep their explicit Open button on the strip;
+    // the lightbox footer carries the row's own new-tab/preview action only.
+    const showUi = !!(action && action.mode !== 'dialog');
+    if (uiWrap) uiWrap.hidden = !showUi;
+    if (showUi && uiInner) {
+        uiInner.textContent = action.label;
+        uiInner.onclick = () => { host.close('ui'); _openToolUi(action); };
+    } else if (uiInner) {
+        uiInner.onclick = null;
     }
-    _decorateToolUiAction(el, ui);
+
+    const delInner = document.getElementById('tool-detail-delete')?.querySelector('button');
+    if (delInner) {
+        delInner.onclick = () => {
+            const target = toolDetailExchange;
+            host.close('delete');
+            if (target) _toolRunDeleteExchange(target);
+        };
+    }
+
+    if (!host.isOpen()) host.showModal();
+}
+
+function _toolRunDeleteExchange(exchange) {
+    _runnerDeleteMessage(exchange, 'tool');
+    _toolRunRemoveExchange(exchange);
+}
+
+function _toolRunRemoveExchange(exchange) {
+    const state = toolRunByExchange.get(exchange);
+    if (!state) return;
+    const idx = state.exchanges.indexOf(exchange);
+    if (idx >= 0) state.exchanges.splice(idx, 1);
+    state.rows.get(exchange.id)?.remove();
+    state.rows.delete(exchange.id);
+    _toolRunRecount(state);
+
+    const container = state.el?.closest('.conversation-container') || null;
+    if (state.exchanges.length === 0) {
+        _toolRunStopTimer(state);
+        state.el._toolRunRemoved = true;
+        for (const view of runnerViews.values()) {
+            if (view.streaming?.toolRun === state) view.streaming.toolRun = null;
+        }
+        if (container) {
+            _vsRemoveElement(container, state.el);
+            _vsRecalculate(container);
+            repinIfStuck(container);
+        } else {
+            state.el.remove();
+        }
+        return;
+    }
+    _toolRunRenderHead(state);
+    _toolRunApplyDefaultOpen(state);
+    _toolRunAfterHeightChange(state);
 }
 
 // Delete / edit / variant (single-author through the runner). Regenerate needs a
@@ -1091,10 +1572,7 @@ async function _hydrateFullHistory(chatId, gen, beforeIdx) {
 
     const firstExistingMsg = container.querySelector('.chat-message');
     const fragment = document.createDocumentFragment();
-    for (const exchange of olderExchanges) {
-        const el = buildExchangeElement(exchange);
-        if (el) fragment.appendChild(el);
-    }
+    _buildExchangesInto(olderExchanges, fragment);
     if (firstExistingMsg) container.insertBefore(fragment, firstExistingMsg);
     else container.appendChild(fragment);
 
@@ -1179,10 +1657,7 @@ async function buildHistoricalDomForChat(conv, container) {
     // No busy overlay: a tail page is ~25 messages and renders in a handful of
     // milliseconds — hiding the screen behind a spinner would be slower than the
     // paint it covers. _vsHideBusy() still runs from _vsActivate as cleanup.
-    for (const exchange of conv.getAll()) {
-        const el = buildExchangeElement(exchange);
-        if (el) container.appendChild(el);
-    }
+    _buildExchangesInto(conv.getAll(), container);
 }
 
 // ============================================
@@ -1271,33 +1746,8 @@ function _openToolUi(action) {
     window.open(action.url, '_blank', 'noopener,noreferrer');
 }
 
-function _decorateToolUiAction(toolEl, ui) {
-    const action = _resolveToolUiAction(ui);
-    if (!action || toolEl.querySelector('.tool-ui-action')) return;
-    const header = toolEl.querySelector('.tool-header');
-    if (!header) return;
-    const btn = document.createElement('nui-button');
-    btn.className = 'action-btn tool-ui-action';
-    btn.title = action.mode === 'preview' ? action.label : action.mode === 'dialog' ? action.label : `${action.label} (new tab)`;
-    btn.dataset.mode = action.mode;
-    btn.dataset.url = action.url;
-    btn.dataset.trusted = String(action.trusted);
-    const inner = document.createElement('button');
-    inner.type = 'button';
-    inner.setAttribute('aria-label', action.label);
-    inner.textContent = action.label;
-    btn.appendChild(inner);
-    btn.addEventListener('click', event => {
-        event.stopPropagation();
-        _openToolUi(action);
-    });
-    const deleteBtn = header.querySelector('.delete-tool');
-    if (deleteBtn) header.insertBefore(btn, deleteBtn);
-    else header.appendChild(btn);
-}
-
 // ============================================
-// Preview tool-call button — "Show in preview" on chat_preview_show tool bubbles
+// Preview tool-call button — "Show in preview" on chat_preview_show rows
 // ============================================
 //
 // When the conversation is reloaded, the tool call (with full content in args)
@@ -1305,14 +1755,11 @@ function _decorateToolUiAction(toolEl, ui) {
 // stored data — no localStorage, no backend, no context bloat. The conversation
 // IS the persistence layer.
 
-function _decoratePreviewToolButton(toolEl, toolName, args) {
+function _decoratePreviewToolButton(rowEl, toolName, args) {
     if (toolName !== 'chat_preview_show') return;
     if (!args || typeof args !== 'object') return;
-
-    const header = toolEl.querySelector('.tool-header');
-    if (!header) return;
     // Don't double-add if already decorated (re-render safety)
-    if (header.querySelector('.reopen-preview')) return;
+    if (rowEl.querySelector('.reopen-preview')) return;
 
     const btn = document.createElement('nui-button');
     btn.className = 'action-btn reopen-preview';
@@ -1325,13 +1772,55 @@ function _decoratePreviewToolButton(toolEl, toolName, args) {
         // become an unhandled rejection.
         preview.show(args).catch(err => console.error('[preview] reopen failed:', err));
     });
+    rowEl.appendChild(btn);
+}
 
-    // Insert before the delete button if present, else append
-    const deleteBtn = header.querySelector('.delete-tool');
-    if (deleteBtn) {
-        header.insertBefore(btn, deleteBtn);
-    } else {
-        header.appendChild(btn);
+// The assistant text attached to a tool exchange renders AFTER the strip.
+function _buildExchangeAssistantElement(exchange) {
+    if (!exchange?.assistant || (!exchange.assistant.content && !exchange.assistant.isStreaming)) return null;
+    const cleanedContent = stripExtraTimestamps(exchange.assistant.content);
+    const assistantParsed = parseTimestamp(cleanedContent);
+    const vers = exchange.assistant?.versions || [];
+    const tsMs = (vers.length > 0 && vers[exchange.assistant?.currentVersion || 0]?.timestamp) || exchange.timestamp || Date.now();
+    const assistantTimestamp = assistantParsed.timestamp || new Date(tsMs).toISOString().slice(0, 16).replace('T', ' @ ');
+    const assistantEl = createAssistantElement(exchange.id, assistantTimestamp, exchange.model);
+    if (exchange._asstMsgId) assistantEl.dataset.messageId = exchange._asstMsgId;
+    const tsLen = exchange.assistant.content.length - assistantParsed.cleanContent.length;
+    if (tsLen > 0) {
+        assistantEl.dataset.timestampLen = tsLen.toString();
+        assistantEl.dataset.timestampStripped = 'true';
+    }
+    updateAssistantContent(assistantEl, assistantParsed.cleanContent, exchange.assistant.reasoning_content);
+    const aEmbed = assistantEl.querySelector('.embed-status');
+    if (aEmbed) _applyEmbedStatusAttrs(aEmbed, exchange.assistant.embedStatus || 'pending', exchange.assistant.embedError);
+    return assistantEl;
+}
+
+// Render a list of exchanges into a container/fragment: consecutive tool
+// exchanges of one turn become ONE strip, followed by the turn's assistant text.
+function _buildExchangesInto(exchanges, target) {
+    for (let i = 0; i < exchanges.length; i++) {
+        const ex = exchanges[i];
+        if (ex.type === 'tool') {
+            const startIdx = i;
+            const group = [];
+            while (i < exchanges.length && exchanges[i].type === 'tool') {
+                group.push(exchanges[i]);
+                i++;
+            }
+            i--;
+            const prevTs = startIdx > 0 ? exchanges[startIdx - 1].timestamp : undefined;
+            target.appendChild(_buildToolRunStripEl(group, { prevTimestamp: prevTs }));
+            const last = group[group.length - 1];
+            const assistantEl = _buildExchangeAssistantElement(last);
+            if (assistantEl) {
+                target.appendChild(assistantEl);
+                if (last.assistant?.isComplete) finalizeAssistantElement(assistantEl, last.id);
+            }
+            continue;
+        }
+        const el = buildExchangeElement(ex);
+        if (el) target.appendChild(el);
     }
 }
 
@@ -1341,103 +1830,16 @@ function _decoratePreviewToolButton(toolEl, toolName, args) {
  */
 function buildExchangeElement(exchange) {
     if (exchange.type === 'tool') {
-        const parsedObj = { name: exchange.tool.name, args: exchange.tool.args };
-        const toolEl = document.createElement('div');
-        toolEl.className = 'chat-message tool';
-        toolEl.dataset.exchangeId = exchange.id;
-        toolEl.dataset.mcpToolName = parsedObj.name;
-
-        const isSuccess = exchange.tool.status === 'success';
-        const isError = exchange.tool.status === 'error';
-        const displayStatus = isSuccess ? 'Success' : (isError ? 'Failed' : 'Pending');
-        const badgeVariant = isSuccess ? 'success' : (isError ? 'danger' : 'primary');
-
-        const hasImages = exchange.tool.images && exchange.tool.images.length > 0;
-
-        // Interpolate content as escaped text, not raw HTML — tool content can
-        // contain arbitrary markup (code examples, SVG, model output), and raw
-        // interpolation would parse it as live HTML on history rebuild.
-        const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        let resultHtml = '';
-        if (isSuccess) resultHtml = `<strong>Result:</strong><br>${esc(exchange.tool.content)}`;
-        else if (isError) resultHtml = `<strong>Error:</strong> ${esc(exchange.tool.content)}`;
-
-        // Compact error summary for the collapsed bubble (full text is in the payload)
-        const errorSummaryHtml = isError
-            ? `<span class="tool-error-text"></span> <span class="tool-error-hint">— click for details</span>`
-            : '';
-
-        toolEl.innerHTML = `
-            <div class="tool-bubble">
-                <div class="message-header tool-header">
-                    <nui-icon name="extension"></nui-icon>
-                    <strong class="tool-title"></strong>
-                    <nui-badge variant="${badgeVariant}" class="tool-status">${displayStatus}</nui-badge>
-                    <nui-button variant="icon" class="action-btn delete-tool" title="Delete Tool Call"><button type="button" aria-label="Delete Tool Call"><nui-icon name="delete"></nui-icon></button></nui-button>
-                </div>
-                <div class="tool-notifications" style="display: ${isError ? 'block' : 'none'};">${errorSummaryHtml}</div>
-                <div class="tool-images" style="display: ${hasImages ? 'block' : 'none'};"></div>
-                <div class="message-content tool-payload" style="display: none;">
-                    <div class="tool-section-title">Arguments</div>
-                    <div class="tool-args"></div>
-                    <div class="tool-section-title">Execution Result</div>
-                    <div class="tool-result">${resultHtml}</div>
-                </div>
-            </div>
-        `;
-        _setToolBubbleText(toolEl, parsedObj.name, parsedObj.args);
-        _setToolImages(toolEl, exchange.tool.images || []);
-        if (isError) toolEl.querySelector('.tool-notifications .tool-error-text').textContent = toolErrorSummary(exchange.tool.content);
-
-        _decoratePreviewToolButton(toolEl, parsedObj.name, parsedObj.args);
-        _decorateToolUiAction(toolEl, exchange.tool.ui);
-
-        toolEl.querySelector('.delete-tool')?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            _runnerDeleteMessage(exchange, 'tool');
-        });
-
-        toolEl.querySelector('.message-header').addEventListener('click', (e) => {
-            if (e.target.tagName.toLowerCase() === 'button' || e.target.closest('button')) return;
-            const payloadBox = toolEl.querySelector('.tool-payload');
-            payloadBox.style.display = payloadBox.style.display === 'none' ? 'block' : 'none';
-            // WI-2: height change detected by the frame loop (wake triggered
-            // by the container's delegated click listener).
-        });
-
-        // Assistant message after tool - create as sibling, not child
-        if (exchange.assistant.content || exchange.assistant.isStreaming) {
-
-            const cleanedContent = stripExtraTimestamps(exchange.assistant.content);
-            const assistantParsed = parseTimestamp(cleanedContent);
-            const vers = exchange.assistant?.versions || [];
-            const tsMs = (vers.length > 0 && vers[exchange.assistant?.currentVersion || 0]?.timestamp) || exchange.timestamp || Date.now();
-            const assistantTimestamp = assistantParsed.timestamp || new Date(tsMs).toISOString().slice(0,16).replace('T',' @ ');
-            const assistantEl = createAssistantElement(exchange.id, assistantTimestamp, exchange.model);
-            if (exchange._asstMsgId) assistantEl.dataset.messageId = exchange._asstMsgId;
-
-            const tsLen = exchange.assistant.content.length - assistantParsed.cleanContent.length;
-            if (tsLen > 0) {
-                assistantEl.dataset.timestampLen = tsLen.toString();
-                assistantEl.dataset.timestampStripped = 'true';
-            }
-            updateAssistantContent(assistantEl, assistantParsed.cleanContent, exchange.assistant.reasoning_content);
-            const aEmbed = assistantEl.querySelector('.embed-status');
-            if (aEmbed) _applyEmbedStatusAttrs(aEmbed, exchange.assistant.embedStatus || 'pending', exchange.assistant.embedError);
-
-            if (exchange.assistant.isComplete) {
-                finalizeAssistantElement(assistantEl, exchange.id);
-            }
-            
-            // Return a DocumentFragment containing both elements as siblings
-            const fragment = document.createDocumentFragment();
-            fragment.appendChild(toolEl);
-            fragment.appendChild(assistantEl);
-
-            return fragment;
-        }
-
-        return toolEl;
+        // A single tool exchange is a one-call strip; the turn's assistant text
+        // rides after it as a sibling.
+        const stripEl = _buildToolRunStripEl([exchange]);
+        const assistantEl = _buildExchangeAssistantElement(exchange);
+        if (!assistantEl) return stripEl;
+        if (exchange.assistant?.isComplete) finalizeAssistantElement(assistantEl, exchange.id);
+        const fragment = document.createDocumentFragment();
+        fragment.appendChild(stripEl);
+        fragment.appendChild(assistantEl);
+        return fragment;
     }
 
     // Regular user + assistant exchange
@@ -4261,93 +4663,14 @@ function _vsRemoveExchangeDom(clickedEl, exchangeId) {
 function renderExchange(exchange, targetContainer = null) {
     const container = targetContainer || getActiveContainer();
     if (exchange.type === 'tool') {
-        const parsedObj = { name: exchange.tool.name, args: exchange.tool.args };
-        const toolEl = document.createElement('div');
-        toolEl.className = 'chat-message tool';
-        toolEl.dataset.exchangeId = exchange.id;
-        toolEl.dataset.mcpToolName = parsedObj.name;
-        
-        const isSuccess = exchange.tool.status === 'success';
-        const isError = exchange.tool.status === 'error';
-        const displayStatus = isSuccess ? 'Success' : (isError ? 'Failed' : 'Pending');
-        const badgeVariant = isSuccess ? 'success' : (isError ? 'danger' : 'primary');
-        
-        const hasImages = exchange.tool.images && exchange.tool.images.length > 0;
-
-        const errorSummaryHtml2 = isError
-            ? `<span class="tool-error-text"></span> <span class="tool-error-hint">— click for details</span>`
-            : '';
-
-        toolEl.innerHTML = `
-            <div class="tool-bubble">
-                <div class="message-header tool-header">
-                    <nui-icon name="extension"></nui-icon>
-                    <strong class="tool-title"></strong>
-                    <nui-badge variant="${badgeVariant}" class="tool-status">${displayStatus}</nui-badge>
-                    <nui-button variant="icon" class="action-btn delete-tool" title="Delete Tool Call"><button type="button" aria-label="Delete Tool Call"><nui-icon name="delete"></nui-icon></button></nui-button>
-                </div>
-                <div class="tool-notifications" style="display: ${isError ? 'block' : 'none'};">${errorSummaryHtml2}</div>
-                  <div class="tool-images" style="display: ${hasImages ? 'block' : 'none'};"></div>
-                <div class="message-content tool-payload" style="display: none;">
-                    <div class="tool-section-title">Arguments</div>
-                    <div class="tool-args"></div>
-                    <div class="tool-section-title">Execution Result</div>
-                    <div class="tool-result"></div>
-                </div>
-            </div>
-        `;
-        _setToolBubbleText(toolEl, parsedObj.name, parsedObj.args);
-        _setToolImages(toolEl, exchange.tool.images || []);
-        if (container) _vsAppendMessage(container, toolEl);
-        if (isError) toolEl.querySelector('.tool-notifications .tool-error-text').textContent = toolErrorSummary(exchange.tool.content);
-
-        _decoratePreviewToolButton(toolEl, parsedObj.name, parsedObj.args);
-        _decorateToolUiAction(toolEl, exchange.tool.ui);
-
-        // Use textContent to prevent SVG/code examples from being parsed as HTML
-        const resultEl = toolEl.querySelector('.tool-result');
-        if (isSuccess) resultEl.innerHTML = `<strong>Result:</strong><br>`;
-        else if (isError) resultEl.innerHTML = `<strong>Error:</strong> `;
-        resultEl.appendChild(document.createTextNode(exchange.tool.content));
-
-        toolEl.querySelector('.delete-tool')?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            _runnerDeleteMessage(exchange, 'tool');
-        });
-
-        toolEl.querySelector('.message-header').addEventListener('click', (e) => {
-            if (e.target.tagName.toLowerCase() === 'button' || e.target.closest('button')) return;
-            const payloadBox = toolEl.querySelector('.tool-payload');
-            payloadBox.style.display = payloadBox.style.display === 'none' ? 'block' : 'none';
-            // WI-2: height change detected by the frame loop (container click listener wakes it).
-        });
-
-        // Assistant message (if exists after tool) - append as sibling after the tool element
-        if (exchange.assistant.content || exchange.assistant.isStreaming) {
-            const cleanedContent = stripExtraTimestamps(exchange.assistant.content);
-            const assistantParsed = parseTimestamp(cleanedContent);
-            const vers = exchange.assistant?.versions || [];
-            const tsMs = (vers.length > 0 && vers[exchange.assistant?.currentVersion || 0]?.timestamp) || exchange.timestamp || Date.now();
-            const assistantTimestamp = assistantParsed.timestamp || new Date(tsMs).toISOString().slice(0,16).replace('T',' @ ');
-            const assistantEl = createAssistantElement(exchange.id, assistantTimestamp, exchange.model);
-
-            const tsLen = exchange.assistant.content.length - assistantParsed.cleanContent.length;
-            if (tsLen > 0) {
-                assistantEl.dataset.timestampLen = tsLen.toString();
-                assistantEl.dataset.timestampStripped = 'true';
-            }
-            updateAssistantContent(assistantEl, assistantParsed.cleanContent, exchange.assistant.reasoning_content);
-            const aEmbed = assistantEl.querySelector('.embed-status');
-            if (aEmbed) _applyEmbedStatusAttrs(aEmbed, exchange.assistant.embedStatus || 'pending', exchange.assistant.embedError);
-            // toolEl was just appended as the last message, so appending the
-            // assistant next preserves ordering. _vsAppendMessage registers a
-            // slot when virtual scroll is active; plain append otherwise.
+        // Legacy entry point (no live caller passes a tool exchange — live
+        // tools go through _runnerToolStart); still renders the strip shape.
+        const stripEl = _buildToolRunStripEl([exchange]);
+        if (container) _vsAppendMessage(container, stripEl);
+        const assistantEl = _buildExchangeAssistantElement(exchange);
+        if (assistantEl) {
             if (container) _vsAppendMessage(container, assistantEl);
-            // User embed status: userEl is already in DOM at this point, so setEmbedStatus works
-            setEmbedStatus(exchange.id, exchange.user?.embedStatus || 'unknown', exchange.user?.embedError, 'user');
-            if (exchange.assistant.isComplete) {
-                finalizeAssistantElement(assistantEl, exchange.id);
-            }
+            if (exchange.assistant?.isComplete) finalizeAssistantElement(assistantEl, exchange.id);
         }
         return;
     }
@@ -7099,11 +7422,8 @@ function jsonStringifyForDisplay(obj, space = 2) {
     return JSON.stringify(sanitized, null, space);
 }
 
-// Compact one-line summary of a tool error for the collapsed bubble header.
-// Tool error content (esp. browser_fetch) can embed hundreds of lines of
-// diagnostic JSON meant for the MODEL, not the screen. The full text stays in
-// the collapsed payload and in the message sent to the model — only the UI
-// surface is compacted. First line, truncated, with a "details" hint.
+// Compact one-line summary of a tool error (first line, truncated) — used by
+// surfaces that preview an error without the full text.
 function toolErrorSummary(content) {
     if (typeof content !== 'string' || content.length === 0) return 'Tool failed';
     const firstLine = content.split('\n')[0].trim();

@@ -518,6 +518,41 @@
         <div id="preview-marks-dialog-content" class="preview-marks-dialog-content"></div>
     </nui-dialog>
 
+    <!-- Tool row detail: one reused lightbox for every row of a tool-run strip. -->
+    <nui-dialog id="tool-detail" placement="center">
+        <dialog>
+            <form method="dialog">
+                <header class="tool-detail-head">
+                    <h2 id="tool-detail-title"></h2>
+                    <nui-badge id="tool-detail-badge" variant="success">Success</nui-badge>
+                </header>
+                <main class="tool-detail-body">
+                    <section class="tool-detail-section">
+                        <h4>Arguments</h4>
+                        <div class="tool-detail-code" id="tool-detail-args"></div>
+                    </section>
+                    <section class="tool-detail-section" id="tool-detail-result-wrap">
+                        <h4>Result</h4>
+                        <div class="tool-detail-code" id="tool-detail-result"></div>
+                    </section>
+                    <section class="tool-detail-section" id="tool-detail-images-wrap" hidden>
+                        <h4>Images</h4>
+                        <div class="tool-detail-images" id="tool-detail-images"></div>
+                    </section>
+                </main>
+                <footer class="tool-detail-foot">
+                    <span class="tool-detail-action" id="tool-detail-ui-wrap" hidden>
+                        <nui-button variant="outline" id="tool-detail-ui"><button type="button"></button></nui-button>
+                    </span>
+                    <span class="tool-detail-action">
+                        <nui-button variant="danger" id="tool-detail-delete"><button type="button">Delete</button></nui-button>
+                    </span>
+                    <nui-button variant="primary"><button type="button" data-action="dialog-close">Close</button></nui-button>
+                </footer>
+            </form>
+        </dialog>
+    </nui-dialog>
+
     <!-- Login Dialog -->
     <nui-dialog id="login-dialog">
         <dialog>
