@@ -1060,6 +1060,249 @@ nui-code pre {
     border-radius: 0.5rem;
 }
 
+/* ============================================
+   Tool-run strip — one collapsed line per turn's tool phase
+   (spec: documentation/Workshop/chat-tool-run-strip-spec.md)
+   App CSS lays out its own wrappers only; NUI components keep their
+   own styling and theme tokens carry every colour.
+   ============================================ */
+
+.chat-message.tool-run {
+    position: relative;
+    overflow: hidden;
+}
+
+.tool-run.err {
+    border-left: 3px solid var(--palette-alert);
+}
+
+/* #messages raises specificity over nui-accordion's own details/summary rules
+   (the accordion's chrome is stripped by class variant; its summary padding,
+   arrow and details border still need to lose). */
+#messages .tool-run-details {
+    display: block;
+    border-bottom: none;
+}
+
+#messages .tool-run-head {
+    display: flex;
+    align-items: center;
+    gap: var(--nui-space-half);
+    min-height: 2.4rem;
+    padding: 0 var(--nui-space-half);
+    border-bottom: none;
+    cursor: pointer;
+    list-style: none;
+    color: var(--text-color-dim);
+    font-size: var(--font-size-small);
+    font-weight: 400;
+    line-height: 1.4;
+}
+
+#messages .tool-run-head::-webkit-details-marker {
+    display: none;
+}
+
+#messages .tool-run-head::after {
+    display: none;
+}
+
+#messages .tool-run.has-links .tool-run-head {
+    padding-right: min(50%, 13rem);
+}
+
+#messages .tool-run-head:hover {
+    background: var(--color-shade2);
+    color: var(--text-color);
+}
+
+.tool-run-lead {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.1rem;
+    height: 1.1rem;
+    flex: none;
+    font-size: 1.1rem;
+    color: var(--text-color-dim);
+}
+
+.tool-run-chev {
+    display: inline-flex;
+    align-items: center;
+    transition: transform 0.15s ease;
+}
+
+.tool-run-details[open] .tool-run-chev {
+    transform: rotate(90deg);
+}
+
+.tool-run-title {
+    display: flex;
+    align-items: center;
+    gap: var(--nui-space-quarter);
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: var(--font-size-small);
+}
+
+.tool-run-live {
+    color: var(--text-color);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tool-run-meta {
+    color: var(--text-color-dim);
+    font-size: var(--font-size-xsmall);
+    font-variant-numeric: tabular-nums;
+}
+
+.tool-run-links {
+    position: absolute;
+    top: 0;
+    right: 0;
+    height: 2.4rem;
+    display: flex;
+    align-items: center;
+    gap: var(--nui-space-quarter);
+    padding-right: var(--nui-space-quarter);
+    pointer-events: none;
+}
+
+.tool-run-link {
+    display: inline-flex;
+    pointer-events: auto;
+}
+
+.tool-run-link-label {
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+.tool-run-details > .tool-run-body {
+    display: none;
+}
+
+.tool-run-details[open] > .tool-run-body {
+    display: flex;
+    flex-direction: column;
+    border-top: thin solid var(--border-shade2);
+    padding: var(--nui-space-quarter) 0;
+}
+
+.tool-run-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--nui-space-quarter);
+    padding: 0 var(--nui-space-half) 0 var(--nui-space-double);
+}
+
+.tool-run-row-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 1rem;
+    height: 1rem;
+    font-size: 1rem;
+    color: var(--text-color-dim);
+}
+
+.tool-run-row-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: left;
+    color: var(--text-color);
+    font-size: var(--font-size-small);
+    text-transform: none;
+    letter-spacing: normal;
+    line-height: 1.4;
+}
+
+.tool-run-row-progress,
+.tool-run-row-meta {
+    color: var(--text-color-dim);
+    font-size: var(--font-size-xsmall);
+    font-variant-numeric: tabular-nums;
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+/* ---- Tool detail lightbox ---- */
+
+.tool-detail-head {
+    display: flex;
+    align-items: center;
+    gap: var(--nui-space-half);
+    margin-bottom: var(--nui-space-half);
+}
+
+.tool-detail-head h2 {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.tool-detail-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--nui-space);
+    min-width: 0;
+}
+
+.tool-detail-section h4 {
+    margin: 0 0 var(--nui-space-quarter);
+    color: var(--text-color-dim);
+    font-size: var(--font-size-xsmall);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+}
+
+.tool-detail-code {
+    max-height: 30vh;
+    overflow: auto;
+}
+
+.tool-detail-error .tool-detail-code {
+    border-left: 3px solid var(--palette-alert);
+    padding-left: var(--nui-space-quarter);
+}
+
+.tool-detail-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--nui-space-half);
+}
+
+.tool-detail-images img {
+    max-width: 100%;
+    border-radius: var(--border-radius1);
+    border: thin solid var(--border-shade2);
+}
+
+.tool-detail-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--nui-space-half);
+    margin-top: var(--nui-space);
+}
+
+.tool-detail-action {
+    display: inline-flex;
+}
+
+.tool-detail-action[hidden] {
+    display: none;
+}
+
 .message-header {
     font-size: 0.75rem;
     color: var(--text-color-dim);
