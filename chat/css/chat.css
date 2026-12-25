@@ -1619,34 +1619,166 @@ nui-code pre {
     font-size: 0.8125rem;
 }
 
-/* Delegated VS Code work (agent-tasks): compact per-conversation strip at the
-   top of the chat pane. Binding is the CURRENT conversation only — chat.js
-   hides it for every other chat. */
-#agent-task-indicator {
+/* Delegated VS Code work (agent-tasks): chip row in flow above the composer,
+   task popover anchored above it, and a state dot on the sidebar chat row. */
+.agent-activity {
     display: flex;
     align-items: center;
-    gap: 0.4rem;
-    margin: 0.5rem 1rem 0;
-    padding: 0.25rem 0.625rem;
-    background: var(--color-base);
-    border: thin solid var(--border-shade2);
-    border-left: 0.2rem solid var(--nui-accent, var(--text-color));
-    border-radius: 0.2rem;
-    font-size: 0.75rem;
-    color: var(--text-color);
+    gap: var(--nui-space-half);
+    flex-wrap: wrap;
+    padding: var(--nui-space-half) var(--composer-pad-inline, 1.5rem) 0;
 }
 
-#agent-task-indicator[hidden] {
+.agent-activity[hidden] {
     display: none;
 }
 
-#agent-task-indicator[data-state='waiting-input'] {
-    border-left-color: #d97706;
+.agent-activity-chips {
+    display: flex;
+    align-items: center;
+    gap: var(--nui-space-half);
+    flex-wrap: wrap;
 }
 
-#agent-task-indicator[data-state='stalled'] {
-    border-left-color: var(--color-danger, #d32f2f);
-    opacity: 0.85;
+.agent-activity-more-label {
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+.agent-activity-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--nui-space-half);
+    min-width: min(28rem, 76vw);
+    max-width: 42rem;
+}
+
+.agent-activity-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--nui-space-half);
+    color: var(--text-color-dim);
+    font-size: var(--font-size-xsmall);
+}
+
+.agent-activity-list {
+    display: flex;
+    flex-direction: column;
+}
+
+.agent-activity-task {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: var(--nui-space-half);
+    align-items: start;
+    padding: var(--nui-space-half) 0;
+    border-top: thin solid var(--border-shade2);
+}
+
+.agent-activity-task:first-child {
+    border-top: none;
+}
+
+.agent-activity-task-dot {
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    margin-top: 0.45rem;
+    background: var(--color-shade5);
+}
+
+.agent-activity-task[data-state='running'] .agent-activity-task-dot {
+    background: var(--palette-activate);
+}
+
+.agent-activity-task[data-state='running-fresh'] .agent-activity-task-dot,
+.chat-history-item-agent[data-state='running-fresh'] {
+    background: var(--palette-activate);
+    animation: agent-dot-pulse 1.2s ease-in-out infinite;
+}
+
+.agent-activity-task[data-state='waiting'] .agent-activity-task-dot,
+.chat-history-item-agent[data-state='waiting'] {
+    background: var(--palette-mark);
+}
+
+.agent-activity-task[data-state='stalled'] .agent-activity-task-dot,
+.chat-history-item-agent[data-state='stalled'] {
+    background: var(--palette-alert);
+}
+
+.agent-activity-task[data-state='done'] .agent-activity-task-dot {
+    background: var(--color-shade5);
+}
+
+.agent-activity-task-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    min-width: 0;
+}
+
+.agent-activity-task-title {
+    font-weight: 600;
+    color: var(--text-color);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.agent-activity-task-meta {
+    color: var(--text-color-dim);
+    font-size: var(--font-size-xsmall);
+}
+
+.agent-activity-task-last {
+    color: var(--text-color);
+    font-size: var(--font-size-xsmall);
+    overflow-wrap: anywhere;
+}
+
+.agent-activity-task-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--nui-space-quarter);
+    flex-wrap: wrap;
+}
+
+/* Sidebar row dot: same state as the bar, no text. */
+.chat-history-item-agent {
+    display: none;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    flex-shrink: 0;
+    margin-top: 0.45rem;
+    background: var(--color-shade5);
+}
+
+.chat-history-item-agent:not([data-state='none']) {
+    display: inline-block;
+}
+
+.chat-history-item-agent[data-state='running'] {
+    background: var(--palette-activate);
+}
+
+.chat-history-item-agent[data-state='done'] {
+    background: var(--color-shade5);
+}
+
+@keyframes agent-dot-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.75); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .agent-activity-task[data-state='running-fresh'] .agent-activity-task-dot,
+    .chat-history-item-agent[data-state='running-fresh'] {
+        animation: none;
+    }
 }
 
 .voice-status[hidden] {

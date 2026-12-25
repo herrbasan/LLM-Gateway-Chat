@@ -11,6 +11,7 @@ const { createNvdbSync, createVectorDrainer } = require('./nvdb-sync');
 const nLogger = require('../lib/nlogger-cjs');
 const convStore = require('./conversation-store');
 const runner = require('./runner');
+const agentTasks = require('./agent-tasks');
 const arenaRunner = require('./arena-runner');
 const mcpPool = require('./mcp-pool');
 const sttRelay = require('./stt-relay');
@@ -108,6 +109,20 @@ const FILES_DIR       = process.env.CHAT_FILES_DIR     || cfg.filesDir          
 // back to this when a user has no own mcp-servers entry (the normal case).
 const MCP_URL         = process.env.MCP_URL            || cfg.mcpUrl             || null;
 
+// Durable AHP delegation receiver (server/agent-tasks.js) cadence. These are
+// operational knobs only — the state machine and the idempotency contract do not
+// depend on their values.
+function configNumber(value, fallback) {
+    if (value === undefined || value === null || value === '') return fallback;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) throw new Error(`invalid numeric config value: ${String(value)}`);
+    return n;
+}
+const AGENT_TASK_POLL_MS = configNumber(process.env.CHAT_AGENT_TASK_POLL_MS ?? cfg.agentTaskPollMs, 2000);
+const AGENT_TASK_CURSOR_PERSIST_MS = configNumber(process.env.CHAT_AGENT_TASK_CURSOR_PERSIST_MS ?? cfg.agentTaskCursorPersistMs, 15000);
+const AGENT_TASK_BACKOFF_MAX_MS = configNumber(process.env.CHAT_AGENT_TASK_BACKOFF_MAX_MS ?? cfg.agentTaskBackoffMaxMs, 60000);
+const AGENT_TASK_STALL_MS = configNumber(process.env.CHAT_AGENT_TASK_STALL_MS ?? cfg.agentTaskStallMs, 120000);
+
 const { gatewayIdentityHeaders } = require('./gateway-identity.js');
 const EMBED_API_KEY = process.env.GATEWAY_API_KEY || cfg.embedApiKey || null;
 
@@ -139,19 +154,16 @@ let embedFailCount = 0;
 // Configurable via MCP_STORAGE_PATH; reliably D:\MCP_Storage on Badkid.
 const MCP_STORAGE_PATH = process.env.MCP_STORAGE_PATH || 'D:\\MCP_Storage';
 
-const PRIME_DIRECTIVE_PATH = path.join(MCP_STORAGE_PATH, 'documentation', 'Workshop', 'Agents_Prime_Chat.md');
+const { createPromptResolver, stripFrontmatter } = require('./prime-directive');
+const PRIME_PROMPTS = createPromptResolver({ storagePath: MCP_STORAGE_PATH });
+const PRIME_DIRECTIVE_PATH = PRIME_PROMPTS.defaultPath;
 
-async function fetchPrimeDirective() {
+async function fetchPrimeDirective(user = null) {
+    const filePath = PRIME_PROMPTS.pathFor(user);
     try {
-        let md = fs.readFileSync(PRIME_DIRECTIVE_PATH, 'utf8');
-        // Strip YAML frontmatter (between first two --- lines)
-        if (md.startsWith('---')) {
-            const second = md.indexOf('---', 3);
-            if (second !== -1) md = md.slice(second + 3).trimStart();
-        }
-        return md;
+        return stripFrontmatter(fs.readFileSync(filePath, 'utf8'));
     } catch (e) {
-        L().warn('Prime directive read failed', { path: PRIME_DIRECTIVE_PATH, error: e?.message }, 'Server');
+        L().warn('Prime directive read failed', { path: filePath, error: e?.message }, 'Server');
         return '';
     }
 }
@@ -689,7 +701,7 @@ runner.init({
     publicOrigin: process.env.CHAT_PUBLIC_ORIGIN || `http://localhost:${PORT}`,
     embedMessageAsync,
     log: L,
-    getInstructions: async () => (await fetchPrimeDirective())
+    getInstructions: async (user) => (await fetchPrimeDirective(user))
         || 'You are a helpful, conversational AI assistant in LLM Gateway Chat. Respond naturally and directly to the user. Use the archive and memory tools (described below) when they help, otherwise just have a natural conversation.',
     idleMs: 10 * 60 * 1000,
     embedBatch,
@@ -716,6 +728,60 @@ mcpPool.init({
     log: L,
     defaultServers: MCP_URL ? [{ id: 'workshop', name: 'workshop', url: MCP_URL }] : []
 });
+// One durable background task per delegated VS Code turn. It owns its watch
+// loop; the runner only hands it the agents.send outcome. The handle is captured
+// here (module scope, so it exists before startBackend() is even invoked) and
+// used by resumeAgentTasks() — the "init has not run" failure cannot occur.
+const AGENT_TASKS = agentTasks.init({
+    log: L,
+    getPool: (user, dbInstance) => mcpPool.getForUser(user, dbInstance),
+    getRunner: (user, dbInstance, conversationId) => runner.getRunner(user, dbInstance, conversationId),
+    pollMs: AGENT_TASK_POLL_MS,
+    cursorPersistMs: AGENT_TASK_CURSOR_PERSIST_MS,
+    backoffMaxMs: AGENT_TASK_BACKOFF_MAX_MS,
+    stallMs: AGENT_TASK_STALL_MS,
+    // Indicator push: on a PERSISTED status transition, tell the conversation's
+    // mounted runner to broadcast — reaching attached views AND the multiplexed
+    // user-level stream. No mounted runner = no view = nothing to tell. This is
+    // presentation fan-out only; the watch loop remains the one supervisor.
+    notifyStatus: (userId, conversationId, summary) => {
+        const r = runner.peekRunner(userId, conversationId);
+        if (r) r.broadcast('agent.task', summary);
+    },
+    // Activity heartbeat: only when a task's lastActivityAt changed (never per poll).
+    notifyActivity: (userId, conversationId, summary) => {
+        const r = runner.peekRunner(userId, conversationId);
+        if (r) r.broadcast('agent.activity', summary);
+    }
+});
+
+/**
+ * Startup recovery for AHP delegations: resume unfinished tasks and re-inject
+ * recorded-but-undelivered completions for every mounted user, with no browser
+ * attached. Runs from the startup chain after startBackend() (users + mounted DBs)
+ * and after initNvdb() (so a mounted owner gets its nVDB mirror), always BEFORE
+ * the listener opens.
+ */
+async function resumeAgentTasks() {
+    try {
+        const { planned, skipped } = agentTasks.planOwnerResume({
+            users: await usersDb.findAll('_type', 'user'),
+            mountedDbNames,
+            userPrefix: NDB_USER_PREFIX
+        });
+        for (const entry of skipped) {
+            L().warn('agent task resume: owner skipped', { userId: entry.userId, reason: entry.reason }, 'AgentTasks');
+        }
+        const result = await AGENT_TASKS.resumeAll({
+            users: planned.map(entry => ({ user: entry.user, dbInstance: getOrLoadUserDb(entry.user) }))
+        });
+        L().info('agent task receiver ready', { owners: planned.length, ...result }, 'AgentTasks');
+    } catch (err) {
+        // The chat backend must serve even when the scan fails; the failure is
+        // loud and explicit — unfinished delegations stay visible in their records.
+        L().error('agent task resume scan failed — unfinished delegations stay unobserved until the next restart', err, {}, 'AgentTasks');
+    }
+}
 arenaRunner.init({
     gatewayUrl: process.env.LLM_GATEWAY_URL || cfg.gatewayUrl || 'http://127.0.0.1:3400',
     gatewayKey: process.env.GATEWAY_API_KEY || null,
@@ -3026,6 +3092,7 @@ setInterval(async () => {
 // a mirror and may be down (degraded mode + watchdog); nDB is the record.
 startBackend()
   .then(() => initNvdb())
+  .then(() => resumeAgentTasks())
   .then(() => {
     const onListening = () => {
       if (logger) {

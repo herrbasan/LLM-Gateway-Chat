@@ -371,7 +371,7 @@ function attachRunnerEvents(chatId) {
             _stashContextReport(chatId, { history: snap.contextHistory || [], retirements: snap.meta?.retirements || {} });
             // Delegated VS Code work (agent-tasks): the snapshot is the initial
             // and reconnect-authoritative reading — live flips ride agent.task.
-            renderAgentTaskIndicator(chatId, snap.agentTasks || null);
+            _setAgentSummary(chatId, snap.agentTasks || null);
             // Authoritative run state — covers a run that started before attach.
             view.running = !!snap.running;
             if (snap.running) _showActivity('Working…');
@@ -391,7 +391,6 @@ function attachRunnerEvents(chatId) {
         'run.status'(d) { _runnerStatus(chatId, d); },
         'chat.progress'(d) { _runnerChatProgress(chatId, d); },
         'change.updated'(d) { changesUI.onChangeEvent(chatId, d); },
-        'agent.task'(d) { _runnerAgentTask(chatId, d); },
         'run.state'(d) {
             const view = runnerViews.get(chatId);
             if (view) view.running = !!d.running;
@@ -418,40 +417,348 @@ function attachRunnerEvents(chatId) {
     });
 }
 
-// ---- delegated VS Code work indicator (agent-tasks) ----
-// Per-conversation, bound to the CURRENT chat only. State arrives from the
-// attach snapshot (snap.agentTasks) and live `agent.task` broadcasts; the map
-// keeps every chat's last reading so switching back restores it without a
-// fetch. No polling — the runner/SSE push is the freshness channel.
-const AGENT_TASK_INDICATORS = new Map(); // chatId → { count, state } | null
-const AGENT_TASK_STATE_LABELS = {
-    'waiting-input': 'waiting for input',
-    'stalled': 'stalled — no progress',
-    'running': 'running'
-};
+// ---- delegated VS Code work: composer activity bar + sidebar dot ----
+// Per-conversation summaries arrive from the attach snapshot (snap.agentTasks)
+// and live `agent.task` (transitions) / `agent.activity` (heartbeat) events.
+// The sidebar dot renders for every conversation; the chip row + popover only
+// for the current one. No backend polling — freshness is a local clock.
+const AGENT_TASK_SUMMARIES = new Map(); // chatId → { count, state, tasks? } | null
+const AGENT_TASK_FRESH_MS = 90000;
+const AGENT_TASK_DONE_FADE_MS = 10 * 60 * 1000;
+const AGENT_TASK_DISMISSED = new Set(); // done task ids dismissed for this page
+let _agentClockTimer = null;
 
-function _runnerAgentTask(chatId, summary) {
-    if (typeof summary?.count !== 'number' || !summary.count) {
-        renderAgentTaskIndicator(chatId, null);
-        return;
-    }
-    renderAgentTaskIndicator(chatId, summary);
+function _agentNormalizeSummary(summary) {
+    if (!summary || typeof summary !== 'object') return null;
+    if (Array.isArray(summary.tasks)) return summary.tasks.length ? summary : null;
+    return summary.count ? summary : null;
 }
 
-function renderAgentTaskIndicator(chatId, summary) {
-    AGENT_TASK_INDICATORS.set(chatId, summary || null);
-    const el = document.getElementById('agent-task-indicator');
-    if (!el) return;
-    if (chatId !== currentChatId || !summary || !summary.count) {
-        el.hidden = true;
+function _agentStateOf(task) {
+    const status = task?.status || 'running';
+    if (status === 'waiting-input') return 'waiting';
+    if (status === 'stalled') return 'stalled';
+    if (status === 'complete' || status === 'failed' || status === 'cancelled') return 'done';
+    return 'running';
+}
+
+function _agentFresh(task) {
+    if (_agentStateOf(task) !== 'running') return false;
+    const at = Date.parse(task.lastActivityAt || '');
+    return Number.isFinite(at) && (Date.now() - at) < AGENT_TASK_FRESH_MS;
+}
+
+function _agentBadgeStatus(state, fresh) {
+    if (state === 'running') return fresh ? 'connecting' : 'online';
+    if (state === 'waiting') return 'away';
+    if (state === 'stalled') return 'offline';
+    return 'idle';
+}
+
+function _agentFormatDuration(ms) {
+    const total = Math.max(0, Math.round((ms || 0) / 1000));
+    if (total < 60) return `${total}s`;
+    const m = Math.floor(total / 60);
+    if (m < 60) return `${m}m ${String(total % 60).padStart(2, '0')}s`;
+    return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+}
+
+function _agentAgo(iso) {
+    const at = Date.parse(iso || '');
+    if (!Number.isFinite(at)) return '';
+    return `${_agentFormatDuration(Date.now() - at)} ago`;
+}
+
+function _agentTasksFor(chatId) {
+    const summary = AGENT_TASK_SUMMARIES.get(chatId);
+    if (!summary) return [];
+    if (!Array.isArray(summary.tasks)) {
+        // Old summary shape ({count, state} only): degrade to counts.
+        if (!summary.count) return [];
+        return [{
+            id: 'legacy',
+            legacy: true,
+            legacyCount: summary.count,
+            title: `${summary.count} delegated`,
+            status: summary.state === 'waiting-input' ? 'waiting-input'
+                : summary.state === 'stalled' ? 'stalled' : 'running'
+        }];
+    }
+    const now = Date.now();
+    return summary.tasks.filter(t => {
+        if (!t || !t.id || AGENT_TASK_DISMISSED.has(t.id)) return false;
+        if (_agentStateOf(t) === 'done' && t.completedAt) {
+            const ended = Date.parse(t.completedAt);
+            if (Number.isFinite(ended) && (now - ended) >= AGENT_TASK_DONE_FADE_MS) return false;
+        }
+        return true;
+    });
+}
+
+function _agentChipData(tasks) {
+    const buckets = { running: [], waiting: [], stalled: [], done: [] };
+    for (const t of tasks) buckets[_agentStateOf(t)].push(t);
+    const chips = [];
+    if (buckets.running.length) {
+        const starts = buckets.running
+            .map(t => Date.parse(t.startedAt || ''))
+            .filter(Number.isFinite);
+        const longest = starts.length ? _agentFormatDuration(Date.now() - Math.min(...starts)) : '';
+        const fresh = buckets.running.some(_agentFresh);
+        const n = buckets.running.length;
+        chips.push({
+            state: 'running',
+            fresh,
+            status: _agentBadgeStatus('running', fresh),
+            label: `${n} running${longest ? ` · longest ${longest}` : ''}`
+        });
+    }
+    const simple = [
+        ['waiting', 'waiting'],
+        ['stalled', 'stalled'],
+        ['done', 'done']
+    ];
+    for (const [state, word] of simple) {
+        const n = buckets[state].length;
+        if (!n) continue;
+        chips.push({ state, fresh: false, status: _agentBadgeStatus(state, false), label: `${n} ${word}` });
+    }
+    return chips;
+}
+
+function _agentSidebarState(summary) {
+    if (!summary) return 'none';
+    if (!Array.isArray(summary.tasks)) {
+        if (!summary.count) return 'none';
+        if (summary.state === 'waiting-input') return 'waiting';
+        if (summary.state === 'stalled') return 'stalled';
+        return 'running';
+    }
+    const tasks = summary.tasks.filter(t => t && t.id && !AGENT_TASK_DISMISSED.has(t.id));
+    const states = tasks.map(_agentStateOf);
+    if (states.includes('waiting')) return 'waiting';
+    if (states.includes('stalled')) return 'stalled';
+    const running = tasks.filter(t => _agentStateOf(t) === 'running');
+    if (running.length) return running.some(_agentFresh) ? 'running-fresh' : 'running';
+    if (states.includes('done')) return 'done';
+    return 'none';
+}
+
+const AGENT_DOT_TITLES = {
+    none: '',
+    running: 'Delegated agent working',
+    'running-fresh': 'Delegated agent active now',
+    waiting: 'Delegated agent waiting for input',
+    stalled: 'Delegated agent stalled',
+    done: 'Delegated agent finished'
+};
+
+function _setAgentSummary(chatId, summary) {
+    AGENT_TASK_SUMMARIES.set(chatId, _agentNormalizeSummary(summary));
+    _updateSidebarAgentDot(chatId);
+    if (chatId === currentChatId) _renderAgentBar();
+}
+
+function _updateSidebarAgentDot(chatId) {
+    const state = _agentSidebarState(AGENT_TASK_SUMMARIES.get(chatId) || null);
+    for (const item of document.querySelectorAll('.chat-history-item')) {
+        if (item.dataset.chatId !== chatId) continue;
+        const dot = item.querySelector('.chat-history-item-agent');
+        if (!dot) continue;
+        dot.dataset.state = state;
+        dot.title = AGENT_DOT_TITLES[state] || '';
+    }
+}
+
+function _agentLastLine(task) {
+    if (task.legacy) return `${task.legacyCount} delegated · ${task.status === 'waiting-input' ? 'waiting for input' : task.status}`;
+    const state = _agentStateOf(task);
+    const ago = _agentAgo(task.lastActivityAt);
+    if (state === 'waiting') {
+        const pa = task.pendingApproval;
+        const kind = pa?.kind === 'input' ? 'input' : 'approval';
+        const q = pa?.question || pa?.toolName || '';
+        return `Waiting for ${kind}${q ? ` — ${q}` : ''}${ago ? ` · ${ago}` : ''}`;
+    }
+    if (state === 'stalled') {
+        return `Stalled — last: ${task.currentTool || 'no events'}${ago ? ` · ${ago}` : ''}`;
+    }
+    if (state === 'done') {
+        const how = task.status === 'failed' ? 'Failed' : task.status === 'cancelled' ? 'Cancelled' : 'Done';
+        return `${how}${ago ? ` · ${ago}` : ''}`;
+    }
+    return `${task.currentTool || 'Activity'}${ago ? ` · ${ago}` : ''}`;
+}
+
+function _agentMetaLine(task) {
+    if (task.legacy) return '';
+    const started = Date.parse(task.startedAt || '');
+    const elapsed = Number.isFinite(started) ? _agentFormatDuration(Date.now() - started) : '';
+    return [task.model, task.repo, elapsed].filter(Boolean).join(' · ');
+}
+
+function _openAgentBoardTask(task) {
+    const origin = getMcpServerOrigin();
+    if (!origin) {
+        console.warn('[agent-board] no MCP origin configured — cannot open the board');
         return;
     }
-    const label = AGENT_TASK_STATE_LABELS[summary.state] || summary.state || 'running';
-    el.textContent = `${summary.count} delegated · ${label}`;
-    el.dataset.state = summary.state || 'running';
-    el.title = `Background VS Code work delegated from this conversation: ${summary.count} task(s), ${label}. They report back here when the turn ends.`;
-    el.setAttribute('aria-label', el.title);
-    el.hidden = false;
+    const url = new URL('/agents', origin);
+    if (task.host) url.searchParams.set('host', task.host);
+    if (task.session) url.searchParams.set('session', task.session);
+    if (task.chat) url.searchParams.set('chat', task.chat);
+    _openToolUi({ mode: 'preview', label: 'Agents board', url: url.toString(), trusted: true });
+}
+
+function _agentActionButton(label, onClick) {
+    const wrap = document.createElement('nui-button');
+    wrap.setAttribute('variant', 'ghost');
+    wrap.setAttribute('size', 'small');
+    const inner = document.createElement('button');
+    inner.type = 'button';
+    inner.textContent = label;
+    wrap.appendChild(inner);
+    inner.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
+    return wrap;
+}
+
+function _agentRowEl(task) {
+    const state = _agentStateOf(task);
+    const fresh = _agentFresh(task);
+    const row = document.createElement('div');
+    row.className = 'agent-activity-task';
+    row.dataset.agentTaskId = task.id;
+    row.dataset.state = fresh ? 'running-fresh' : state;
+
+    const dot = document.createElement('span');
+    dot.className = 'agent-activity-task-dot';
+    dot.setAttribute('aria-hidden', 'true');
+
+    const body = document.createElement('div');
+    body.className = 'agent-activity-task-body';
+    const title = document.createElement('div');
+    title.className = 'agent-activity-task-title';
+    title.textContent = task.title || (task.legacy ? `${task.legacyCount} delegated` : 'Delegated task');
+    const meta = document.createElement('div');
+    meta.className = 'agent-activity-task-meta';
+    meta.textContent = _agentMetaLine(task);
+    const last = document.createElement('div');
+    last.className = 'agent-activity-task-last';
+    last.textContent = _agentLastLine(task);
+    body.append(title, meta, last);
+
+    const actions = document.createElement('div');
+    actions.className = 'agent-activity-task-actions';
+    if (!task.legacy) {
+        if (state === 'done') {
+            actions.appendChild(_agentActionButton('Dismiss', () => {
+                AGENT_TASK_DISMISSED.add(task.id);
+                _renderAgentBar();
+                _updateSidebarAgentDot(currentChatId);
+            }));
+        }
+        actions.appendChild(_agentActionButton('Open in VS Code', () => _openAgentBoardTask(task)));
+    }
+
+    row.append(dot, body, actions);
+    return row;
+}
+
+function _renderAgentPopoverList(tasks) {
+    const listEl = document.getElementById('agent-activity-list');
+    if (!listEl) return;
+    listEl.replaceChildren(...tasks.map(_agentRowEl));
+}
+
+function _renderAgentBar() {
+    const bar = document.getElementById('agent-activity');
+    const chipsEl = document.getElementById('agent-activity-chips');
+    const listEl = document.getElementById('agent-activity-list');
+    if (!bar || !chipsEl || !listEl) return;
+    const tasks = _agentTasksFor(currentChatId);
+    if (!tasks.length) {
+        bar.hidden = true;
+        chipsEl.replaceChildren();
+        listEl.replaceChildren();
+        _syncAgentClock();
+        return;
+    }
+    bar.hidden = false;
+    chipsEl.replaceChildren();
+    for (const chip of _agentChipData(tasks)) {
+        const wrap = document.createElement('nui-button');
+        wrap.setAttribute('variant', 'ghost');
+        wrap.dataset.agentChip = chip.state;
+        const inner = document.createElement('button');
+        inner.type = 'button';
+        const badge = document.createElement('nui-badge');
+        badge.setAttribute('status', chip.status);
+        badge.dataset.agentChipBadge = '1';
+        badge.textContent = chip.label;
+        inner.appendChild(badge);
+        wrap.appendChild(inner);
+        inner.addEventListener('click', () => _toggleAgentPopover());
+        chipsEl.appendChild(wrap);
+    }
+    _renderAgentPopoverList(tasks);
+    _syncAgentClock();
+}
+
+function _toggleAgentPopover() {
+    const pop = document.getElementById('agent-activity-popover');
+    if (!pop) return;
+    if (pop.isOpen()) pop.hide(); else pop.show();
+}
+
+function initAgentActivityUi() {
+    const pop = document.getElementById('agent-activity-popover');
+    const closeBtn = document.getElementById('agent-activity-popover-close');
+    if (closeBtn) {
+        closeBtn.querySelector('button')?.addEventListener('click', () => pop?.hide());
+    }
+    _renderAgentBar();
+}
+
+function _syncAgentClock() {
+    const needs = _agentTasksFor(currentChatId).length > 0;
+    if (needs && !_agentClockTimer) {
+        _agentClockTimer = setInterval(_tickAgentClock, 1000);
+    } else if (!needs && _agentClockTimer) {
+        clearInterval(_agentClockTimer);
+        _agentClockTimer = null;
+    }
+}
+
+function _tickAgentClock() {
+    const tasks = _agentTasksFor(currentChatId);
+    if (!tasks.length) { _renderAgentBar(); return; }
+    const chipsEl = document.getElementById('agent-activity-chips');
+    const listEl = document.getElementById('agent-activity-list');
+    if (!chipsEl || !listEl) return;
+    const chips = _agentChipData(tasks);
+    const chipEls = [...chipsEl.querySelectorAll('[data-agent-chip]')];
+    if (chipEls.length !== chips.length) { _renderAgentBar(); return; }
+    for (const chip of chips) {
+        const el = chipsEl.querySelector(`[data-agent-chip="${chip.state}"]`);
+        if (!el) { _renderAgentBar(); return; }
+        const badge = el.querySelector('[data-agent-chip-badge]');
+        if (badge) {
+            badge.setAttribute('status', chip.status);
+            if (badge.textContent !== chip.label) badge.textContent = chip.label;
+        }
+    }
+    const rowEls = [...listEl.querySelectorAll('[data-agent-task-id]')];
+    if (rowEls.length !== tasks.length) { _renderAgentBar(); return; }
+    for (const task of tasks) {
+        const row = rowEls.find(r => r.dataset.agentTaskId === task.id);
+        if (!row) { _renderAgentBar(); return; }
+        const state = _agentStateOf(task);
+        row.dataset.state = _agentFresh(task) ? 'running-fresh' : state;
+        const meta = row.querySelector('.agent-activity-task-meta');
+        if (meta) meta.textContent = _agentMetaLine(task);
+        const last = row.querySelector('.agent-activity-task-last');
+        if (last) last.textContent = _agentLastLine(task);
+    }
 }
 
 function _runnerAppEvent(chatId, event) {
@@ -2113,6 +2420,7 @@ async function init() {
     // deleted on another view) re-fetches + re-renders this history. refreshList()
     // is idempotent; renderHistoryList() has a structural-signature guard so it
     // only rebuilds when something actually changed.
+    initAgentActivityUi();
     if (CONFIG.enableBackend === true && typeof CONFIG.backendUrl === 'string') {
         const onListChange = async () => {
             await chatHistory.refreshList();
@@ -2122,6 +2430,12 @@ async function init() {
             'chat.created': onListChange,
             'chat.updated': onListChange,
             'chat.deleted': onListChange
+        });
+        // Agent-task events are per conversation but not per attached view:
+        // they feed the current chat's activity bar AND background sidebar dots.
+        runnerClient.attachAgentEvents({
+            'agent.task': (d) => { if (d?.chatId) _setAgentSummary(d.chatId, d); },
+            'agent.activity': (d) => { if (d?.chatId) _setAgentSummary(d.chatId, d); }
         });
     }
 
@@ -6000,7 +6314,7 @@ async function startNewChat() {
     hostedApps.setConversation(DRAFT_CHAT_ID);
     // A brand-new draft has no delegations — hide the indicator (its map entry
     // would belong to whatever chat the user came from).
-    renderAgentTaskIndicator(DRAFT_CHAT_ID, null);
+    _setAgentSummary(DRAFT_CHAT_ID, null);
 
     // Toggle: show the draft, hide others
     for (const [id, container] of chatContainers.entries()) {
@@ -6285,7 +6599,7 @@ async function switchChat(targetChatId) {
     hostedApps.setConversation(currentChatId);
     // Delegated-work indicator belongs to the incoming conversation: restore
     // its last reading from the map (a live agent.task or snapshot refreshes it).
-    renderAgentTaskIndicator(targetChatId, AGENT_TASK_INDICATORS.get(targetChatId) || null);
+    _setAgentSummary(targetChatId, AGENT_TASK_SUMMARIES.get(targetChatId) || null);
 
     // 1. Get or create the container for this chat (creates DOM node if first time)
     const targetContainer = getOrCreateContainer(targetChatId);
@@ -6949,6 +7263,15 @@ function renderChatTabItem(chat) {
 
     const topRow = document.createElement('div');
     topRow.className = 'chat-history-item-top-row';
+
+    // Delegated-work dot: same state as the activity bar, no text.
+    const agentDot = document.createElement('span');
+    agentDot.className = 'chat-history-item-agent';
+    const dotState = _agentSidebarState(AGENT_TASK_SUMMARIES.get(chat.id) || null);
+    agentDot.dataset.state = dotState;
+    agentDot.title = AGENT_DOT_TITLES[dotState] || '';
+    agentDot.setAttribute('aria-hidden', 'true');
+    topRow.appendChild(agentDot);
 
     if (chat.pinned) {
         const pinIcon = document.createElement('nui-icon');

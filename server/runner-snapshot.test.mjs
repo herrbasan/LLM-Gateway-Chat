@@ -147,7 +147,7 @@ test('cold mount reads the conversation once and paints the pill from the persis
             const snap = await instance.buildSnapshot();
             assert.deepEqual(reads, { session: 1, conversation: 1, peek: 2 }, 'buildSnapshot() reuses the hydration — no second read');
             assert.deepEqual(Object.keys(snap).sort(), [
-                'appEvents', 'baseIdx', 'contextHistory', 'convSeq', 'hasMore',
+                'agentTasks', 'appEvents', 'baseIdx', 'contextHistory', 'convSeq', 'hasMore',
                 'inFlight', 'lastRun', 'messages', 'meta', 'running', 'totalMessages'
             ]);
             assert.equal(snap.baseIdx, 0, 'a short conversation is fully loaded');
@@ -187,6 +187,47 @@ test('a small conversation with no persisted context is counted, and the cache s
             assert.ok(cached && cached.key, 'the count is cached for the next attach');
             await instance.buildSnapshot();
             assert.equal(instance._countCache.key, cached.key, 'unchanged conversation keeps the cached count');
+        } finally {
+            clearTimeout(instance.idleTimer);
+        }
+    });
+});
+
+test("the snapshot carries this conversation's delegated-task summary, isolated by chat and cleared on terminal", async () => {
+    await withServer(async () => {
+        const messages = [{ idx: 0, id: 'u0', role: 'user', content: 'hello' }];
+        const now = '2026-01-01T00:00:00.000Z';
+        const task = (id, conversationId, status, state = 'watching') => ({
+            _id: `t_${id}`, _type: 'agent_task', id, conversationId, state, status,
+            ...(state === 'terminal' ? { terminalState: 'complete', outcome: 'unknown' } : {})
+        });
+        const docs = [
+            ...makeDocs('chat_iso', messages),
+            task('a1', 'chat_iso', 'running'),
+            task('a2', 'chat_iso', 'stalled'),
+            task('a3', 'chat_iso', 'complete', 'terminal'),
+            task('a4', 'chat_other', 'waiting-input')
+        ];
+        const { db } = makeDb(docs);
+        const instance = await runner.getRunner({ id: 'user_chat_iso' }, { db }, 'chat_iso');
+        try {
+            const snap = await instance.buildSnapshot();
+            assert.equal(snap.agentTasks.count, 2, 'own live tasks counted; terminal and OTHER conversations excluded');
+            assert.equal(snap.agentTasks.state, 'stalled');
+            assert.deepEqual(snap.agentTasks.tasks.map(t => t.id), ['a1', 'a2'], 'the task list rides beside count/state');
+
+            docs[3].status = 'waiting-input'; // docs[3] is a2 (chat_iso, stalled)
+            const raised = await instance.buildSnapshot();
+            assert.equal(raised.agentTasks.count, 2);
+            assert.equal(raised.agentTasks.state, 'waiting-input', 'priority follows the live docs');
+
+            docs[2].status = 'complete';
+            docs[3].status = 'complete';
+            docs[2].state = 'terminal';
+            docs[3].state = 'terminal';
+            // terminal records are undated here, so the done window drops them
+            const settled = await instance.buildSnapshot();
+            assert.equal(settled.agentTasks, null, 'all own tasks terminal → null (indicator hidden)');
         } finally {
             clearTimeout(instance.idleTimer);
         }

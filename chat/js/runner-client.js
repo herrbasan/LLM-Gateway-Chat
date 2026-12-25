@@ -21,8 +21,12 @@ const EVENT_NAMES = [
     'snapshot', 'run.start', 'run.retry', 'delta', 'tool.start', 'tool.end', 'tool.progress',
     'msg.assistant', 'msg.user', 'msg.deleted',
     'run.end', 'run.status', 'error', 'embed.status', 'model.changed',
-    'chat.progress', 'change.updated'
+    'chat.progress', 'agent.task', 'agent.activity', 'change.updated'
 ];
+
+// Agent-task events are conversation-scoped but NOT view-scoped: they carry a
+// chatId and must reach the sidebar even when that chat has no attached view.
+const AGENT_EVENT_NAMES = ['agent.task', 'agent.activity'];
 
 // Event names the user-level list stream emits (sidebar sync across devices).
 const LIST_EVENT_NAMES = ['chat.created', 'chat.updated', 'chat.deleted'];
@@ -94,6 +98,7 @@ async function _api(method, path, body) {
 let sharedEs = null;
 const chatHandlers = new Map();   // chatId → handlers object
 const listHandlers = new Set();   // handlers objects for list events
+const agentHandlers = new Set();  // handlers objects for agent.task / agent.activity (any chat)
 
 function _ensureStream() {
     if (sharedEs) return sharedEs;
@@ -107,6 +112,11 @@ function _ensureStream() {
             const data = _parseJSON(e.data);
             const handlers = data.chatId ? chatHandlers.get(data.chatId) : null;
             if (typeof handlers?.[name] === 'function') handlers[name](data);
+            if (AGENT_EVENT_NAMES.includes(name)) {
+                for (const h of agentHandlers) {
+                    if (typeof h[name] === 'function') h[name](data);
+                }
+            }
         });
     }
     for (const name of LIST_EVENT_NAMES) {
@@ -198,4 +208,12 @@ function attachListEvents(handlers = {}) {
     return { close: () => { listHandlers.delete(handlers); } };
 }
 
-export const runnerClient = { attach, send, abort, retry, deleteMessage, editMessage, loadAllEarlierMessages, attachListEvents, onAuthError, onOfflineChange };
+// Agent-task events for EVERY conversation (sidebar dots + the current chat's
+// activity bar). handlers maps 'agent.task' / 'agent.activity' → callback(data).
+function attachAgentEvents(handlers = {}) {
+    agentHandlers.add(handlers);
+    _ensureStream();
+    return { close: () => { agentHandlers.delete(handlers); } };
+}
+
+export const runnerClient = { attach, send, abort, retry, deleteMessage, editMessage, loadAllEarlierMessages, attachListEvents, attachAgentEvents, onAuthError, onOfflineChange };
