@@ -35,8 +35,19 @@ export function messagesToExchanges(messages) {
         let lastToolExchange = null;
         const pendingTools = new Map();
         const groupExchanges = [];
+        // Interim assistant text/reasoning (a hop that ended in tool_calls) is a
+        // STEP of the strip, not a chat bubble: it rides on the tool exchange
+        // that follows it in the group so the strip builder can place it before
+        // that hop's rows (spec §2.6). Reasoning-only hops become Thoughts steps.
+        let pendingStep = null;
+        const attachStep = (toolEx) => {
+            if (!pendingStep) return;
+            toolEx.step = pendingStep;
+            pendingStep = null;
+        };
 
-        for (const msg of group) {
+        for (let gi = 0; gi < group.length; gi++) {
+            const msg = group[gi];
             if (msg.role === 'user') {
                 regularExchange = {
                     id: 'ex_' + (Date.now() + Math.random()),
@@ -61,11 +72,20 @@ export function messagesToExchanges(messages) {
                     user: { role: 'user', content: '', attachments: [] },
                     assistant: { role: 'assistant', content: '', versions: [], currentVersion: 0, isStreaming: false, isComplete: false }
                 };
+                attachStep(toolEx);
                 groupExchanges.push(toolEx);
                 lastToolExchange = toolEx;
             } else if (msg.role === 'assistant') {
                 const content = (msg.content || '').trim();
                 if (!content && !msg.reasoning_content) continue;
+                if (group.slice(gi + 1).some(m => m.role === 'tool')) {
+                    if (content || msg.reasoning_content) {
+                        pendingStep ||= { text: '', reasoning: '' };
+                        if (content) pendingStep.text = pendingStep.text ? pendingStep.text + '\n' + content : content;
+                        if (msg.reasoning_content) pendingStep.reasoning = pendingStep.reasoning ? pendingStep.reasoning + '\n' + msg.reasoning_content : msg.reasoning_content;
+                    }
+                    continue;
+                }
                 const target = lastToolExchange || regularExchange;
                 if (target) {
                     target._asstMsgId = msg.id || null;
@@ -99,7 +119,7 @@ export function messagesToExchanges(messages) {
         }
 
         for (const [toolName, toolMsg] of pendingTools) {
-            groupExchanges.push({
+            const toolEx = {
                 id: 'ex_' + (Date.now() + Math.random()),
                 timestamp: toolMsg.timestamp || Date.now(),
                 type: 'tool',
@@ -107,7 +127,9 @@ export function messagesToExchanges(messages) {
                 tool: { name: toolName || 'unknown', args: toolMsg.toolArgs || {}, status: 'pending', content: toolMsg.content || '', images: toolMsg.toolImages || [] },
                 user: { role: 'user', content: '', attachments: [] },
                 assistant: { role: 'assistant', content: '', versions: [], currentVersion: 0, isStreaming: false, isComplete: false }
-            });
+            };
+            attachStep(toolEx);
+            groupExchanges.push(toolEx);
         }
         if (regularExchange) groupExchanges.push(regularExchange);
         // Timestamps order a turn's own pieces (the user exchange is built last

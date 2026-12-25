@@ -331,7 +331,7 @@ function attachRunnerEvents(chatId) {
     if (runnerViews.has(chatId)) return; // idempotent — background chats keep their stream
 
     const container = getOrCreateContainer(chatId);
-    const view = { es: null, running: false, scrollToBottomOnRender: true, streaming: { exchangeId: null, el: null, content: '', reasoningContent: '', toolBubbles: new Map(), toolRun: null, phase: 'Working…', phaseStart: 0, tickTimer: null } };
+    const view = { es: null, running: false, scrollToBottomOnRender: true, streaming: { exchangeId: null, el: null, content: '', reasoningContent: '', toolBubbles: new Map(), toolRun: null, pendingSteps: [], phase: 'Working…', phaseStart: 0, tickTimer: null } };
     runnerViews.set(chatId, view);
 
     view.es = runnerClient.attach(chatId, {
@@ -656,6 +656,10 @@ function _runnerRunEnd(chatId, d) {
     // chain (a queued follow-up re-fires run.start, which re-sets the flag).
     const chainDone = d.finishReason !== 'tool_calls';
     if (view && chainDone) view.running = false;
+    // Spec §2.6: a hop that ends in tool_calls had interim text, not a reply —
+    // its text moves into the strip as a step and the bubble goes away.
+    if (!chainDone) _runnerInterimToStep(chatId, s);
+    else if (s.pendingSteps?.length) _toolRunFlushPendingSteps(chatId, s);
     // One strip per turn: the turn's tool phase ends when the chain drains
     // (a tool_calls hop keeps it open for the next hop's tools).
     if (chainDone) _toolRunFinalizeLive(chatId);
@@ -1153,6 +1157,87 @@ function _toolRunRefreshRow(state, exchange) {
     _toolRunCollectUi(state, exchange);
 }
 
+// The Thoughts collapsible used inside a step (same .thinking-block component
+// as a bubble's thoughts, dim, no chat header, no action icons).
+let _toolRunThoughtsSeq = 0;
+
+function _toolRunThoughtsEl(reasoning) {
+    const id = `thinking-step-${++_toolRunThoughtsSeq}`;
+    const block = document.createElement('div');
+    block.className = 'thinking-block collapsed tool-run-step-thoughts';
+    block.id = id;
+
+    const header = document.createElement('div');
+    header.className = 'thinking-header';
+    header.addEventListener('click', () => window.toggleThinking(id));
+    const icon = document.createElement('nui-icon');
+    icon.setAttribute('name', 'lightbulb_2');
+    icon.setAttribute('aria-hidden', 'true');
+    const title = document.createElement('span');
+    title.className = 'thinking-title';
+    title.textContent = 'Thoughts';
+    const toggle = document.createElement('span');
+    toggle.className = 'thinking-toggle';
+    toggle.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"></polyline></svg>';
+    header.append(icon, title, toggle);
+
+    const content = document.createElement('div');
+    content.className = 'thinking-content';
+    content.textContent = reasoning;
+
+    block.append(header, content);
+    return block;
+}
+
+// A step is the interim assistant output of a hop that ended in tool_calls:
+// its text line and/or its Thoughts block, rendered dim inside the strip body.
+function _toolRunAddStep(state, step) {
+    const text = typeof step === 'string' ? step : (step?.text || '').trim();
+    const reasoning = typeof step === 'string' ? '' : (step?.reasoning || '');
+    if (!text && !reasoning) return;
+    const line = document.createElement('div');
+    line.className = 'tool-run-step';
+    if (text) {
+        const textEl = document.createElement('div');
+        textEl.className = 'tool-run-step-text';
+        textEl.textContent = text;
+        line.appendChild(textEl);
+    }
+    if (reasoning) line.appendChild(_toolRunThoughtsEl(reasoning));
+    state.bodyEl?.appendChild(line);
+}
+
+// A hop that ended in tool_calls: its text/reasoning becomes a pending step
+// and its bubble is removed at once; the step lands in the strip before the
+// next hop's first row.
+function _runnerInterimToStep(chatId, s) {
+    const conv = activeConversations.get(chatId);
+    const ex = conv?.getExchange?.(s.exchangeId);
+    const text = (ex?.assistant?.content || s.content || '').trim();
+    const reasoning = ex?.assistant?.reasoning_content || s.reasoningContent || '';
+    if (text || reasoning) (s.pendingSteps ||= []).push({ text, reasoning });
+    if (ex?.assistant) {
+        ex.assistant.content = '';
+        ex.assistant.reasoning_content = null;
+    }
+    if (s.el) {
+        _vsRemoveElement(getOrCreateContainer(chatId), s.el);
+        s.el = null;
+    }
+}
+
+function _toolRunFlushPendingSteps(chatId, s) {
+    const steps = s.pendingSteps;
+    if (!steps?.length) return;
+    s.pendingSteps = [];
+    const container = getOrCreateContainer(chatId);
+    const state = _toolRunEnsureLive(chatId, s, container);
+    for (const text of steps) _toolRunAddStep(state, text);
+    _toolRunRenderHead(state);
+    _toolRunRenderLinks(state);
+    _toolRunAfterHeightChange(state);
+}
+
 // Live strip: created on the first tool.start of a turn, reused by later tool
 // calls in the same turn (across tool_calls hops).
 function _toolRunEnsureLive(chatId, s, container) {
@@ -1187,6 +1272,7 @@ function _runnerToolStart(chatId, d) {
     const exchange = _toolRunNewExchange(d.name, d.args);
     conv.exchanges.push(exchange);
 
+    _toolRunFlushPendingSteps(chatId, s);
     const state = _toolRunEnsureLive(chatId, s, container);
     state.currentTool = formatToolDisplayName(d.name || 'unknown', d.args);
     state.progressText = '';
@@ -1343,6 +1429,7 @@ function _buildToolRunStripEl(exchanges, opts = {}) {
             ex.tool.durationMs = ex.timestamp - prevTs;
         }
         prevTs = ex.timestamp;
+        if (ex.step?.text || ex.step?.reasoning) _toolRunAddStep(state, ex.step);
         _toolRunAddRow(state, ex);
     }
     _toolRunRecount(state);

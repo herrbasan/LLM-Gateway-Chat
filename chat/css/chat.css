@@ -1193,6 +1193,23 @@ nui-code pre {
     padding: var(--nui-space-quarter) 0;
 }
 
+.tool-run-step {
+    padding: var(--nui-space-quarter) var(--nui-space-half) var(--nui-space-quarter) var(--nui-space-double);
+    color: var(--text-color-dim);
+    font-size: var(--font-size-small);
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.tool-run-step .thinking-block {
+    margin-bottom: 0;
+}
+
+.tool-run-step-text + .thinking-block {
+    margin-top: var(--nui-space-quarter);
+}
+
 .tool-run-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
