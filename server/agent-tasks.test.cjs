@@ -628,6 +628,116 @@ test('a backend/MCP outage keeps the task alive with backoff, then completes whe
     }
 });
 
+// ------------------------------------------------- departed host (#103)
+
+const DEPARTED_RESULT = {
+    isError: true,
+    content: [{ type: 'text', text: 'agents: unknown host "h1"; registered: code-9b7671b448b6' }]
+};
+
+test('a departed host parks the task immediately, keeps its last state, and stops retrying (#103)', async () => {
+    const store = makeStore();
+    const pool = makePool(async () => DEPARTED_RESULT);
+    const { manager, dbInstance, log } = harness({ store, pool, runner: makeRunner() });
+    try {
+        await manager.handleSendOutcome({ user: USER, dbInstance, conversationId: 'chat_one', args: {}, result: SEND_RESULT });
+        await waitFor(() => store.docs[0].state === 'parked', { label: 'task parked' });
+        const doc = store.docs[0];
+        assert.equal(doc.status, 'departed');
+        assert.equal(doc.parked.reason, 'host-departed');
+        assert.equal(doc.parked.host, 'h1');
+        assert.match(doc.parked.message, /unknown host "h1"/);
+        assert.equal(doc.parked.lastObserved, null);
+        assert.equal(doc.target.pendingId, 'p1', 'the target is retained for reattach');
+        assert.equal(doc.sendState, 'started');
+        assert.equal(doc.completion ?? null, null, 'a departed host is never a terminal claim');
+        assert.equal(doc.lastError.departed, true);
+
+        await new Promise(resolve => setTimeout(resolve, 40));
+        assert.equal(pool.calls.length, 1, 'no background retry after parking');
+        assert.equal(manager.loopCount(), 0, 'the watch loop stops');
+        assert.ok(log.entries.some(e => e.level === 'warn' && e.message === 'agent task parked — host departed'));
+    } finally {
+        manager.stopAll();
+    }
+});
+
+test('startup never wakes a parked task — reattach is explicit (#103)', async () => {
+    const store = makeStore();
+    const seeded = await seedTask(store, { conversationId: 'chat_x' });
+    Object.assign(store.docs.find(d => d._id === seeded.id), {
+        state: 'parked',
+        status: 'departed',
+        parked: { reason: 'host-departed', host: 'h1', message: 'unknown host "h1"', at: '2026-12-24T10:00:00.000Z', lastStatus: 'running', lastObserved: 'active' }
+    });
+    const pool = makePool(async () => mcpText(watchBody({ state: 'complete', terminal: true }, 'c1')));
+    const { manager, dbInstance } = harness({ store, pool, runner: makeRunner() });
+    try {
+        const result = await manager.resumeAll({ users: [{ user: USER, dbInstance }] });
+        assert.deepEqual(result, { scanned: 1, started: 0, skipped: 1 });
+        assert.equal(pool.calls.length, 0);
+        assert.equal(store.docs[0].state, 'parked');
+    } finally {
+        manager.stopAll();
+    }
+});
+
+test('reattachTask resumes a parked task when its host returns, and re-parks once if it is still gone (#103)', async () => {
+    const store = makeStore();
+    let hostBack = false;
+    const pool = makePool(async () =>
+        hostBack
+            ? mcpText(watchBody({ state: 'complete', terminal: true }, 'c9'))
+            : DEPARTED_RESULT);
+    const runner = makeRunner();
+    const { manager, dbInstance } = harness({ store, pool, runner });
+    try {
+        await manager.handleSendOutcome({ user: USER, dbInstance, conversationId: 'chat_one', args: {}, result: SEND_RESULT });
+        await waitFor(() => store.docs[0].state === 'parked', { label: 'parked' });
+        const taskId = store.docs[0].id;
+
+        const stillGone = await manager.reattachTask({ user: USER, dbInstance, taskId });
+        assert.equal(stillGone.reattached, true);
+        await waitFor(() => store.docs[0].state === 'parked' && pool.calls.length === 2, { label: 're-parked once' });
+        await new Promise(resolve => setTimeout(resolve, 30));
+        assert.equal(pool.calls.length, 2, 'one attempt, then parked again — still no loop');
+
+        hostBack = true;
+        const back = await manager.reattachTask({ user: USER, dbInstance, taskId });
+        assert.equal(back.reattached, true);
+        await waitFor(() => store.docs[0].completion?.delivered, { label: 'completion after reattach' });
+        assert.equal(store.docs[0].state, 'terminal');
+        assert.equal(store.docs[0].parked, null);
+
+        const again = await manager.reattachTask({ user: USER, dbInstance, taskId });
+        assert.deepEqual(again, { taskId, reattached: false, reason: 'terminal' });
+    } finally {
+        manager.stopAll();
+    }
+});
+
+test('reattachParked reattaches only parked tasks (#103)', async () => {
+    const store = makeStore();
+    const parkedSeed = await seedTask(store, { conversationId: 'chat_a', taskId: `atask_${'p'.repeat(32)}` });
+    const watchingSeed = await seedTask(store, { conversationId: 'chat_b', taskId: `atask_${'w'.repeat(32)}` });
+    Object.assign(store.docs.find(d => d._id === parkedSeed.id), {
+        state: 'parked',
+        status: 'departed',
+        parked: { reason: 'host-departed', host: 'h1', message: 'unknown host', at: '2026-12-24T10:00:00.000Z', lastStatus: 'running', lastObserved: 'active' }
+    });
+    const pool = makePool(async () => mcpText(watchBody({ state: 'complete', terminal: true }, 'c1')));
+    const { manager, dbInstance } = harness({ store, pool, runner: makeRunner() });
+    try {
+        const result = await manager.reattachParked({ user: USER, dbInstance });
+        assert.deepEqual(result.reattached, [parkedSeed.taskId]);
+        assert.deepEqual(result.skipped, []);
+        await waitFor(() => store.docs.find(d => d._id === parkedSeed.id).state === 'terminal', { label: 'reattached task completed' });
+        assert.equal(store.docs.find(d => d._id === watchingSeed.id).state, 'watching');
+    } finally {
+        manager.stopAll();
+    }
+});
+
 // ---------------------------------------------- exactly-once and crash windows
 
 test('crash window: terminal recorded but never delivered — recovery injects once, then never again', async () => {
@@ -1643,6 +1753,40 @@ test('agent_tasks internal tool lists live tasks, hides terminal by default, and
 
     const all = JSON.parse((await executeInternalTool('agent_tasks', { include_terminal: true }, ctx)).content[0].text);
     assert.equal(all.total, 2);
+});
+
+test('agent_tasks surfaces parked departure state and reattaches explicitly (#103)', async () => {
+    const { executeInternalTool } = require('./internal-tools');
+    const store = makeStore();
+    const seeded = await seedTask(store, { taskId: `atask_${'d'.repeat(32)}`, conversationId: 'chat_one' });
+    Object.assign(store.docs[0], {
+        state: 'parked',
+        status: 'departed',
+        parked: {
+            reason: 'host-departed', host: 'h1', message: 'unknown host "h1"',
+            at: '2026-12-24T10:00:00.000Z', lastStatus: 'running', lastObserved: 'active'
+        },
+        lastError: { at: '2026-12-24T10:00:00.000Z', message: 'unknown host "h1"', attempts: 1, departed: true }
+    });
+    let reattached = null;
+    const manager = {
+        async reattachTask(args) { reattached = args; return { taskId: args.taskId, reattached: true }; },
+        async reattachParked() { return { reattached: [], skipped: [] }; }
+    };
+    const ctx = { user: USER, dbInstance: { db: store, dbName: 'chat_one' }, agentTasksManager: manager };
+
+    const listed = JSON.parse((await executeInternalTool('agent_tasks', {}, ctx)).content[0].text);
+    assert.equal(listed.total, 1, 'a parked task is live (not hidden as terminal)');
+    assert.equal(listed.tasks[0].state, 'parked');
+    assert.equal(listed.tasks[0].status, 'departed');
+    assert.equal(listed.tasks[0].parked.reason, 'host-departed');
+    assert.equal(listed.tasks[0].parked.lastObserved, 'active', 'the last useful state is retained');
+    assert.equal(listed.tasks[0].lastError.message, 'unknown host "h1"');
+
+    const res = JSON.parse((await executeInternalTool('agent_tasks', { action: 'reattach', id: seeded.taskId }, ctx)).content[0].text);
+    assert.equal(res.ok, true);
+    assert.equal(res.reattached, true);
+    assert.equal(reattached.taskId, seeded.taskId);
 });
 
 // ------------------------------------------- activity heartbeat (agent.activity)

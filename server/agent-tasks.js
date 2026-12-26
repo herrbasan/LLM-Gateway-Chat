@@ -88,6 +88,12 @@ const INTERRUPTION_MARKER_RE = /Response interrupted: the model stopped before f
 // transport/tool failure: the task keeps its progress and retries.
 const CURSOR_LOST_RE = /cursor|snapshot/i;
 
+// The target host is gone (editor closed, host restarted with a new identity).
+// mcp_server answers `agents: unknown host "<id>"; registered: …` or
+// `no local agent host is registered`. Retrying cannot bring it back: the task
+// is parked and only an explicit reattach resumes it (#103).
+const HOST_DEPARTED_RE = /unknown host\b|no local agent host is registered/i;
+
 class AgentTaskContractError extends Error {
     constructor(message) {
         super(message);
@@ -340,7 +346,7 @@ function hasPendingInput(observed) {
 // them (waiting-input beats stalled beats running), and the task list behind the
 // activity bar (live tasks + terminal ones for DONE_WINDOW_MS so the "done"
 // chip can fade out). `count`/`state` keep their old live-only meaning.
-const CHAT_STATUS_PRIORITY = ['waiting-input', 'stalled', 'running'];
+const CHAT_STATUS_PRIORITY = ['waiting-input', 'departed', 'stalled', 'running'];
 const DONE_WINDOW_MS = 10 * 60 * 1000;
 
 function summarizeConversationTasks(docs, conversationId) {
@@ -538,7 +544,10 @@ function validateTaskDoc(doc) {
     if (!str(doc.id) || !doc.id.startsWith('atask_')) return 'missing/invalid id';
     if (!str(doc.conversationId)) return 'missing conversationId';
     if (!str(doc.target?.session)) return 'missing target.session';
-    if (doc.state !== 'watching' && doc.state !== 'terminal') return `unknown state ${JSON.stringify(doc.state)}`;
+    if (doc.state !== 'watching' && doc.state !== 'parked' && doc.state !== 'terminal') {
+        return `unknown state ${JSON.stringify(doc.state)}`;
+    }
+    if (doc.state === 'parked' && !str(doc.parked?.reason)) return 'parked without a reason';
     if (doc.state === 'terminal') {
         if (!TERMINAL_STATES.has(doc.terminalState)) return 'terminal without terminalState';
         if (!OUTCOMES.has(doc.outcome)) return 'terminal without outcome';
@@ -877,6 +886,42 @@ function createManager(options = {}) {
         task.doc._seq = patched.seq;
     }
 
+    // Park a task whose target host is gone (#103): the last useful state is
+    // kept (observed, sendState, target, turn mapping), the status becomes
+    // `departed`, and the loop stops — no background retry, no terminal claim.
+    async function parkTask(db, task, err, attempts, reason = 'host-departed') {
+        const at = now();
+        const fresh = await loadTask(db, task.id);
+        if (!fresh) return null;
+        if (fresh.state === 'terminal' || fresh.state === 'parked') return fresh;
+        const parked = {
+            reason,
+            host: fresh.target?.host || null,
+            message: err?.message || String(err),
+            at,
+            lastStatus: fresh.status || null,
+            lastObserved: fresh.observed ?? null
+        };
+        try {
+            await db.patch(fresh._id, [
+                { op: 'set', path: 'state', value: 'parked' },
+                { op: 'set', path: 'status', value: 'departed' },
+                { op: 'set', path: 'parked', value: parked },
+                { op: 'set', path: 'lastError', value: { at, message: parked.message, attempts, departed: true } },
+                { op: 'set', path: 'updatedAt', value: at }
+            ], { ifSeq: fresh._seq });
+        } catch (patchErr) {
+            if (!isSeqConflict(patchErr)) throw patchErr;
+            log().warn('agent task park write lost a race — the winning writer owns state', { taskId: fresh.id }, 'AgentTasks');
+            return null;
+        }
+        log().warn('agent task parked — host departed', {
+            taskId: fresh.id, chatId: fresh.conversationId, host: parked.host,
+            reason, lastObserved: parked.lastObserved, error: parked.message
+        }, 'AgentTasks');
+        return { ...fresh, state: 'parked', status: 'departed', parked };
+    }
+
     async function clearCursor(task) {
         const at = now();
         const patched = await task.db.patch(task.doc._id, [
@@ -1093,6 +1138,7 @@ function createManager(options = {}) {
 
     function classifyWatchError(err) {
         if (err?.cursorInvalid === true) return 'cursor';
+        if (HOST_DEPARTED_RE.test(err?.message || '')) return 'departed';
         if (err instanceof AgentTaskContractError) return 'contract';
         if (CURSOR_LOST_RE.test(err?.message || '')) return 'cursor';
         return 'transport';
@@ -1145,6 +1191,20 @@ function createManager(options = {}) {
                 }
                 state.failures += 1;
                 logErrorTransition(taskId, err, state.failures, kind);
+                if (kind === 'departed') {
+                    // The host is gone: park once and stop. No retry loop, no
+                    // terminal claim; the last useful state is retained with the
+                    // departure reason and explicit reattach resumes it (#103).
+                    try {
+                        const parked = await parkTask(dbInstance.db, task, err, state.failures);
+                        if (parked && parked.status !== task.status) {
+                            await notifyTransition(dbInstance.db, user.id, task.conversationId, task.status, parked.status);
+                        }
+                    } catch (parkErr) {
+                        log().error('agent task park failed', parkErr, { taskId }, 'AgentTasks');
+                    }
+                    return;
+                }
                 try {
                     await recordWatchError({ db: dbInstance.db, doc: task }, err, state.failures);
                 } catch (writeErr) {
@@ -1381,6 +1441,9 @@ function createManager(options = {}) {
                     skipped += 1;
                     continue;
                 }
+                // A task parked for a departed host is NOT woken by a restart: the
+                // host stays gone until an explicit reattachTask (#103).
+                if (doc.state === 'parked') { skipped += 1; continue; }
                 if (doc.state === 'terminal' && doc.completion?.delivered) { skipped += 1; continue; }
                 const promise = startTask(user, dbInstance, doc.id);
                 if (!promise) { skipped += 1; continue; }
@@ -1403,10 +1466,67 @@ function createManager(options = {}) {
         delivering.clear();
     }
 
+    /**
+     * Explicit reattach for a task parked because its host departed (#103).
+     * Clears the parked state and restarts the watch loop; if the host is still
+     * gone the first watch parks it again immediately (no loop).
+     */
+    async function reattachTask({ user, dbInstance, taskId }) {
+        if (!user?.id) throw new Error('agent-tasks: user required');
+        if (!dbInstance?.db) throw new Error('agent-tasks: dbInstance required');
+        if (!str(taskId)) throw new Error('agent-tasks: taskId required');
+        const db = dbInstance.db;
+        const task = await loadTask(db, taskId);
+        if (!task) throw new Error(`agent-tasks: task ${taskId} not found`);
+        const problem = validateTaskDoc(task);
+        if (problem) throw new Error(`agent-tasks: task ${taskId} cannot be reattached: ${problem}`);
+        if (task.state === 'terminal') return { taskId, reattached: false, reason: 'terminal' };
+        if (task.state === 'watching') return { taskId, reattached: false, reason: 'already-watching' };
+        const at = now();
+        try {
+            await db.patch(task._id, [
+                { op: 'set', path: 'state', value: 'watching' },
+                { op: 'set', path: 'status', value: task.parked?.lastStatus || 'running' },
+                { op: 'set', path: 'parked', value: null },
+                { op: 'set', path: 'lastProgressAt', value: at },
+                { op: 'set', path: 'lastError', value: null },
+                { op: 'set', path: 'updatedAt', value: at }
+            ], { ifSeq: task._seq });
+        } catch (err) {
+            if (!isSeqConflict(err)) throw err;
+            return { taskId, reattached: false, reason: 'concurrent-write' };
+        }
+        log().info('agent task reattached by explicit request', {
+            taskId, host: task.target?.host || null
+        }, 'AgentTasks');
+        startTask(user, dbInstance, taskId);
+        return { taskId, reattached: true };
+    }
+
+    /** Reattach every parked task for an owner (optionally one conversation). */
+    async function reattachParked({ user, dbInstance, conversationId } = {}) {
+        if (!user?.id) throw new Error('agent-tasks: user required');
+        if (!dbInstance?.db) throw new Error('agent-tasks: dbInstance required');
+        const docs = await listOwnerTasks(dbInstance.db);
+        const parked = docs.filter(doc =>
+            doc && doc._type === TASK_TYPE && doc.state === 'parked'
+            && (!conversationId || doc.conversationId === conversationId));
+        const reattached = [];
+        const skipped = [];
+        for (const doc of parked) {
+            const result = await reattachTask({ user, dbInstance, taskId: doc.id });
+            if (result.reattached) reattached.push(doc.id);
+            else skipped.push(result);
+        }
+        return { reattached, skipped };
+    }
+
     return {
         handleSendOutcome,
         resumeAll,
         startTask,
+        reattachTask,
+        reattachParked,
         stopAll,
         // exposed for tests and for a future status surface
         loopCount: () => loops.size,
@@ -1444,5 +1564,6 @@ module.exports = {
     TERMINAL_STATES,
     WATCH_STATES,
     OUTCOMES,
+    HOST_DEPARTED_RE,
     AgentTaskContractError
 };
