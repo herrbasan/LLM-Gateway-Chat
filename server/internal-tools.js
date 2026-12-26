@@ -12,6 +12,7 @@
 
 const storageTools = require('./storage-tools');
 const retireView = require('./retire-view');
+const { TASK_TYPE } = require('./agent-tasks');
 const { formatMessageTs } = require('./api-view');
 const { preflightPreviewUrl } = require('./preview-content');
 const { openHostedApp } = require('./hosted-apps');
@@ -846,11 +847,34 @@ const RETIREMENT_TOOL_DEFS = [
     }
 ];
 
-const INTERNAL_TOOL_NAMES = new Set([...ARCHIVE_TOOL_DEFS, ...RETIREMENT_TOOL_DEFS, ...storageTools.TOOL_DEFS].map(t => t.function.name));
+// AHP delegation status (agent-tasks.js): the one read surface for background
+// VS Code turns — the model asks, the backend answers from the durable records.
+const AGENT_TASK_TOOL_DEFS = [
+    {
+        type: 'function',
+        function: {
+            name: 'agent_tasks',
+            description: `${SERVER_EXEC_NOTE}\\n\\nList YOUR durable AHP delegation tasks — background VS Code turns this conversation delegated via agents.send — with their live status. Use it to answer "is my delegated turn still running / waiting / finished?" instead of guessing. Each record reports status (running | waiting-input | stalled | departed | complete | failed | cancelled), the delegated target (host/session/chat + pending/turn ids), outcome evidence for terminal tasks, and timestamps. A departed host parks the task (state parked, status departed, parked.reason + lastError) with no background retry; action:"reattach" resumes parked task(s) once the editor/host is back. Finished tasks are hidden by default — they already reported their completion in the conversation; pass include_terminal to re-read one.`,
+            parameters: {
+                type: 'object',
+                properties: {
+                    action: { type: 'string', enum: ['reattach'], description: 'reattach: resume parked task(s) whose host departed. With id: that task; otherwise every parked task for the conversation/owner. Re-checks immediately; if the host is still gone the task re-parks.' },
+                    id: { type: 'string', description: 'One exact task id (atask_…). Returns that record even when terminal.' },
+                    conversationId: { type: 'string', description: 'Filter by originating conversation id.' },
+                    include_terminal: { type: 'boolean', description: 'Also return terminal (complete/failed/cancelled) records. Default false.' },
+                    limit: { type: 'integer', description: 'Maximum records returned (default 20, max 50).' }
+                },
+                required: []
+            }
+        }
+    }
+];
+
+const INTERNAL_TOOL_NAMES = new Set([...ARCHIVE_TOOL_DEFS, ...RETIREMENT_TOOL_DEFS, ...storageTools.TOOL_DEFS, ...AGENT_TASK_TOOL_DEFS].map(t => t.function.name));
 
 function getToolDefs({ chunkTransform = false } = {}) {
     const defs = chunkTransform ? [...ARCHIVE_TOOL_DEFS, ...RETIREMENT_TOOL_DEFS] : [...ARCHIVE_TOOL_DEFS];
-    return [...defs, ...storageTools.TOOL_DEFS];
+    return [...defs, ...storageTools.TOOL_DEFS, ...AGENT_TASK_TOOL_DEFS];
 }
 
 function isInternalTool(name) {
@@ -915,6 +939,68 @@ function lastUserIdx(msgs) {
     return msgs.length;
 }
 
+// Compact read model of one agent_task record. A record written before the
+// status field existed falls back to the derivation from state/terminalState.
+function agentTaskSummary(d) {
+    const fallbackStatus = d.state === 'terminal'
+        ? (d.terminalState === 'error' ? 'failed' : d.terminalState)
+        : 'running';
+    return {
+        id: d.id,
+        conversationId: d.conversationId,
+        status: d.status || fallbackStatus,
+        state: d.state,
+        observed: d.observed ?? null,
+        sendState: d.sendState ?? null,
+        terminalState: d.terminalState ?? null,
+        outcome: d.outcome ?? null,
+        basis: d.completion?.basis ?? null,
+        confidence: d.completion?.confidence ?? null,
+        target: d.target ? {
+            host: d.target.host ?? null,
+            session: d.target.session,
+            chat: d.target.chat || '',
+            pendingId: d.target.pendingId ?? null,
+            turnId: d.target.turnId ?? null
+        } : null,
+        parked: d.parked ?? null,
+        deliveredAt: d.completion?.delivered?.at ?? null,
+        lastProgressAt: d.lastProgressAt ?? null,
+        lastError: d.lastError ?? null,
+        createdAt: d.createdAt ?? null,
+        updatedAt: d.updatedAt ?? null,
+        terminalAt: d.terminalAt ?? null
+    };
+}
+
+async function executeAgentTasks(args, { dbInstance, user, manager } = {}) {
+    if (args.action === 'reattach') {
+        if (!user?.id) throw new Error('agent_tasks: reattach needs a user');
+        const m = manager || require('./agent-tasks').getManager();
+        const result = args.id
+            ? await m.reattachTask({ user, dbInstance, taskId: args.id })
+            : await m.reattachParked({ user, dbInstance, conversationId: args.conversationId || null });
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, action: 'reattach', ...result }, null, 2) }] };
+    }
+    const docs = await dbInstance.db.findAll('_type', TASK_TYPE);
+    let list = Array.isArray(docs) ? docs : [];
+    if (args.id) list = list.filter(d => d.id === args.id);
+    if (args.conversationId) list = list.filter(d => d.conversationId === args.conversationId);
+    if (!args.id && args.include_terminal !== true) list = list.filter(d => d.state !== 'terminal');
+    list = list.slice().sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const limit = Math.max(1, Math.min(Number(args.limit) || 20, 50));
+    return {
+        content: [{
+            type: 'text',
+            text: JSON.stringify({
+                tasks: list.slice(0, limit).map(agentTaskSummary),
+                total: list.length,
+                truncated: list.length > limit
+            }, null, 2)
+        }]
+    };
+}
+
 async function executeInternalTool(name, args, ctx) {
     const { user, dbInstance, conversationId, mcpOrigin, publicOrigin, embedDeps } = ctx;
     const { db } = dbInstance;
@@ -950,6 +1036,9 @@ async function executeInternalTool(name, args, ctx) {
 
         case 'chat_preview_state':
             return await executePreviewState(args, { dbInstance, conversationId });
+
+        case 'agent_tasks':
+            return await executeAgentTasks(args, { dbInstance, user, manager: ctx.agentTasksManager || null });
 
         case 'chat_archive_update_metadata':
             return await executeUpdateMetadata(args, { db, conversationId, user });
