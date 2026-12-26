@@ -15,6 +15,7 @@ const { buildSystemPrompt } = require('./system-prompt');
 const { countApiMessages, breakdownApiMessages } = require('./token-count');
 const mcpPool = require('./mcp-pool');
 const internalTools = require('./internal-tools');
+const agentTasks = require('./agent-tasks');
 const { normalizeAppEvent } = require('./hosted-apps');
 
 let DEPS = null;
@@ -148,6 +149,19 @@ function errorDetailFromBody(text, fallback) {
     msg = msg.replace(/\s+/g, ' ').trim();
     if (!msg) return fallback;
     return msg.length > 300 ? msg.slice(0, 300) + '…' : msg;
+}
+
+// AHP task id rode into a tool result without rewriting what the tool said: a
+// JSON object gains one field, prose gets one trailing line.
+function attachTaskId(text, taskId) {
+    const raw = String(text ?? '');
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch { /* prose result — append instead */ }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (!('taskId' in parsed)) parsed.taskId = taskId;
+        return JSON.stringify(parsed);
+    }
+    return `${raw}\n\n[taskId: ${taskId}]`;
 }
 
 // #30/#34 backstop: a chunk label in an outbound tool payload is a context-
@@ -612,6 +626,12 @@ class Runner {
             DEPS.log().warn('Snapshot context count failed', { chatId: this.conversationId, error: e.message }, 'Runner');
         }
         if (realContext == null && lastAssistant?.context) realContext = lastAssistant.context;
+        // Delegated VS Code work for THIS conversation — the view's indicator
+        // binds to the attach/reconnect snapshot, live flips ride agent.task.
+        const agentTaskSummary = await agentTasks.summarizeConversationTasks(
+            await this.dbInstance.db.findAll('_type', agentTasks.TASK_TYPE),
+            this.conversationId
+        );
         return {
             meta: {
                 id: this.session.id,
@@ -635,6 +655,7 @@ class Runner {
             appEvents: Array.isArray(this.conv.appEvents) ? this.conv.appEvents : [],
             inFlight: this.inFlight ? this.inFlightView() : null,
             running: this.running,
+            agentTasks: agentTaskSummary,
             contextHistory: this.contextHistory,
             lastRun: lastAssistant ? { usage: lastAssistant.usage ?? null, context: realContext } : { usage: null, context: realContext }
         };
@@ -660,6 +681,15 @@ class Runner {
         const previewContext = convStore.validatePreviewContext(body.previewContext);
         const clientId = typeof body.clientId === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(body.clientId)
             ? body.clientId : null;
+        // Server-side completion injection (agent-tasks) carries the completion
+        // event id so a re-send after a crash can never append the turn twice.
+        let completionEventId = null;
+        if (body.completionEventId !== undefined && body.completionEventId !== null) {
+            if (typeof body.completionEventId !== 'string' || !/^[A-Za-z0-9_.:#-]{8,200}$/.test(body.completionEventId)) {
+                throw new Error('send: completionEventId must be a completion event id');
+            }
+            completionEventId = body.completionEventId;
+        }
         // A retry after a lost response must not append the same user turn twice.
         // The optional client id makes send idempotent while the view keeps its
         // optimistic outbox entry outside canonical history (#54).
@@ -668,6 +698,23 @@ class Runner {
             const existing = this.conv.messages.find(m => m.role === 'user' && m.clientId === clientId);
             if (existing) return { message: existing, duplicate: true };
         }
+        // The event id is the durable dedupe key for a completion message. A
+        // duplicate only needs a wake when the stored turn is the tail and no run
+        // is active — the crash window between "message persisted" and "run
+        // started". An answered or in-flight turn is left alone, so recovery can
+        // never start a second run for the same event.
+        if (completionEventId) {
+            const existing = this.conv.messages.find(m => m.role === 'user' && m.completionEventId === completionEventId);
+            if (existing) {
+                const isTail = this.conv.messages[this.conv.messages.length - 1]?.id === existing.id;
+                const resumed = isTail && !this.running;
+                if (resumed) {
+                    this.pendingSends++;
+                    await this.kick();
+                }
+                return { message: existing, duplicate: true, resumed };
+            }
+        }
         const { message } = await convStore.appendConversationMessage(this.ctx(), {
             conversationId: this.conversationId,
             role: 'user',
@@ -675,6 +722,7 @@ class Runner {
             attachments: body.attachments,
             model: body.model || this.session.model || null,
             clientId,
+            completionEventId,
             ...(previewContext ? { previewContext } : {})
         });
         if (!this.pendingModel) this.pendingModel = message.model || null;
@@ -854,7 +902,7 @@ class Runner {
     }
 
     async _assemblePayload(turnModel = null) {
-        const instructions = await DEPS.getInstructions();
+        const instructions = await DEPS.getInstructions(this.user);
         const pool = await mcpPool.getForUser(this.user, this.dbInstance);
         const mcpOrigin = await pool.getStorageOrigin();
         const pendingAppEvents = this._pendingAppEvents();
@@ -1325,6 +1373,8 @@ class Runner {
             DEPS.log().info('Runner tool call', { chatId: this.conversationId, tool: tc.function.name }, 'Runner');
             this.broadcast('tool.start', { toolCallId: tc.id, name: tc.function.name, args, exchangeId: f.exchangeId, messageId: f.messageId });
             let status = 'success', resultText = '', resultImages = [], resultUi = null;
+            let result = null;
+            let isAgentSend = false;
             try {
                 if (labelHits.bare.length > 0) {
                     throw new Error(`Chunk label (${labelHits.bare.join(', ')}) used as argument content but is unknown to this conversation's chunk view — labels are context references, never content. Re-emit the call with the full text the label refers to.`);
@@ -1338,6 +1388,11 @@ class Runner {
                 const isChatSend = chatDispatcher !== null
                     && tc.function.name === chatDispatcher
                     && args.method === 'chat.send';
+                // AHP delegation (agents.send): the outcome is handed to the
+                // durable task receiver below, never awaited for the observation.
+                isAgentSend = chatDispatcher !== null
+                    && tc.function.name === chatDispatcher
+                    && args.method === 'agents.send';
                 // MCP progress relay: opts.onProgress registers a progressToken
                 // with the pool; notifications/progress frames from the server
                 // (forge tools call ctx.progress throughout) become tool.progress
@@ -1345,7 +1400,7 @@ class Runner {
                 const onProgress = (message, progress, total) => {
                     this.broadcast('tool.progress', { toolCallId: tc.id, message, progress, total, exchangeId: f.exchangeId, messageId: f.messageId });
                 };
-                const result = internalTools.isInternalTool(tc.function.name)
+                result = internalTools.isInternalTool(tc.function.name)
                     ? await internalTools.executeInternalTool(tc.function.name, args, this.internalToolCtx())
                     : isChatSend
                         ? await this._callToolWithChatProgress(pool, chatDispatcher, args, f)
@@ -1360,6 +1415,29 @@ class Runner {
             } catch (e) {
                 status = 'error';
                 resultText = `Tool error: ${e.message}`;
+            }
+            // AHP delegation receiver: a successful or ambiguous agents.send
+            // creates (or recovers) exactly one durable task, keyed by the owning
+            // user + conversation + target + send handle. The taskId rides in the
+            // tool result; the watch loop runs independently of this run and of
+            // any browser, so aborting here does not abandon the delegation.
+            if (isAgentSend && status === 'success') {
+                try {
+                    const tracked = await agentTasks.getManager().handleSendOutcome({
+                        user: this.user,
+                        dbInstance: this.dbInstance,
+                        conversationId: this.conversationId,
+                        args,
+                        result
+                    });
+                    if (tracked?.taskId) resultText = attachTaskId(resultText, tracked.taskId);
+                } catch (err) {
+                    // The delegation already happened upstream; a receiver failure
+                    // must not rewrite the tool outcome. Fail loud in the log.
+                    DEPS.log().error('agents.send outcome not tracked', err, {
+                        chatId: this.conversationId, error: err?.message
+                    }, 'AgentTasks');
+                }
             }
             // Insert the tool result at its RESERVED position — right after the
             // assistant (f.idx + 1 + i). A queued user send that landed between

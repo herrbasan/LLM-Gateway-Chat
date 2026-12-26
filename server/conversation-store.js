@@ -102,6 +102,7 @@ function normalizeStoredMessage(msg = {}) {
     if (msg.reasoning_content) message.reasoning_content = msg.reasoning_content;
     if (msg.thinking_signature) message.thinking_signature = msg.thinking_signature;
     if (msg.clientId) message.clientId = msg.clientId;
+    if (msg.completionEventId) message.completionEventId = msg.completionEventId;
     if (msg.streamStats) message.streamStats = msg.streamStats;
     if (msg.usage) message.usage = msg.usage;
     if (msg.context) message.context = msg.context;

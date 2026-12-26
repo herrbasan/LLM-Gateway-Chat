@@ -73,7 +73,7 @@ function nextRequestId() {
 }
 
 class ServerConn {
-    constructor(cfg, log, onReconnect) {
+    constructor(cfg, log, onReconnect, owner = null) {
         this.id = cfg.id;
         this.url = cfg.url;
         this.name = cfg.name || cfg.url;
@@ -87,11 +87,17 @@ class ServerConn {
         this._retryTimer = null;
         this._wasDown = false;      // transition marker — log down/recovered once
         this.onReconnect = onReconnect || null; // pool registry rebuild after recovery
+        // Logged-in chat user, sent as X-MCP-User so the workshop can scope
+        // per-user state (memory banks). Without it the server treats the
+        // caller as its default owner — the VS Code clients' identity.
+        this.owner = owner;
     }
 
     async connect() {
         const sseUrl = deriveSseUrl(this.url);
-        const resp = await fetch(sseUrl, { headers: { Accept: 'text/event-stream' } });
+        const headers = { Accept: 'text/event-stream' };
+        if (this.owner) headers['X-MCP-User'] = this.owner;
+        const resp = await fetch(sseUrl, { headers });
         if (!resp.ok || !resp.body) throw new Error(`SSE connect HTTP ${resp.status}`);
         this.status = 'connected';
         this._readLoop(resp); // background, not awaited
@@ -262,9 +268,11 @@ class ServerConn {
 
         let resp;
         try {
+            const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
+            if (this.owner) headers['X-MCP-User'] = this.owner;
             resp = await fetch(this.postEndpoint, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+                headers,
                 body: JSON.stringify(payload),
                 signal: ac.signal
             });
@@ -372,7 +380,7 @@ class UserPool {
         const userList = (Array.isArray(s['mcp-servers']) && s['mcp-servers'].length)
             ? s['mcp-servers']
             : (Array.isArray(s.mcpServers) ? s.mcpServers : []);
-        this.servers = (userList.length ? userList : DEFAULT_SERVERS).map(cfg => new ServerConn(cfg, this.log, () => this.rebuildRegistry()));
+        this.servers = (userList.length ? userList : DEFAULT_SERVERS).map(cfg => new ServerConn(cfg, this.log, () => this.rebuildRegistry(), this.user?.username || null));
         this._settingsLoaded = true;
     }
 
@@ -499,4 +507,16 @@ async function getForUser(user, dbInstance) {
     return p;
 }
 
-module.exports = { init, getForUser };
+// The workshop's single `tools` dispatcher (native name, or the `__`-prefixed
+// disambiguated form). Callers that need to dispatch a method by name — the
+// agents.send interceptor and the agent-task watch loop — must find the SAME
+// entry, so the scan lives here once instead of being copied per call site.
+function findWorkshopDispatcher(pool) {
+    if (!pool?.registry) throw new Error('findWorkshopDispatcher: pool has no registry');
+    for (const name of pool.registry.keys()) {
+        if (name === 'tools' || name.endsWith('__tools')) return name;
+    }
+    return null;
+}
+
+module.exports = { init, getForUser, findWorkshopDispatcher };
