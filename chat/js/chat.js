@@ -367,7 +367,11 @@ function attachRunnerEvents(chatId) {
                     requestAnimationFrame(() => _hydrateFullHistory(chatId, gen, beforeIdx));
                 }
             });
-            if (snap.lastRun?.context) updateOverallContext(snap.lastRun.context);
+            // The pill belongs to THIS conversation. The snapshot is authoritative
+            // (it also re-fires on edit/delete), so a null reading drops any
+            // value this tab recorded earlier for the chat.
+            if (!snap.lastRun?.context) lastRealContext.delete(chatId);
+            updateOverallContext(snap.lastRun?.context || null, chatId);
             _stashContextReport(chatId, { history: snap.contextHistory || [], retirements: snap.meta?.retirements || {} });
             // Delegated VS Code work (agent-tasks): the snapshot is the initial
             // and reconnect-authoritative reading — live flips ride agent.task.
@@ -987,7 +991,7 @@ function _runnerRunEnd(chatId, d) {
         assistant.setActivity('');
         assistant.endTurn();
     }
-    if (d.context) { updateOverallContext(d.context); _appendContextTurn(chatId, d.context); }
+    if (d.context) { updateOverallContext(d.context, chatId); _appendContextTurn(chatId, d.context); }
     markChatAsStreaming(chatId, false);
     updateSendButton();
     s.el = null;
@@ -2011,7 +2015,7 @@ async function _hydrateFullHistory(chatId, gen, beforeIdx) {
 
     const firstExistingMsg = container.querySelector('.chat-message');
     const fragment = document.createDocumentFragment();
-    _buildExchangesInto(olderExchanges, fragment);
+    _buildExchangesInto(olderExchanges, fragment, conv);
     if (firstExistingMsg) container.insertBefore(fragment, firstExistingMsg);
     else container.appendChild(fragment);
 
@@ -2096,7 +2100,7 @@ async function buildHistoricalDomForChat(conv, container) {
     // No busy overlay: a tail page is ~25 messages and renders in a handful of
     // milliseconds — hiding the screen behind a spinner would be slower than the
     // paint it covers. _vsHideBusy() still runs from _vsActivate as cleanup.
-    _buildExchangesInto(conv.getAll(), container);
+    _buildExchangesInto(conv.getAll(), container, conv);
 }
 
 // ============================================
@@ -2209,7 +2213,7 @@ function _buildExchangeAssistantElement(exchange) {
 
 // Render a list of exchanges into a container/fragment: consecutive tool
 // exchanges of one turn become ONE strip, followed by the turn's assistant text.
-function _buildExchangesInto(exchanges, target) {
+function _buildExchangesInto(exchanges, target, convRef = null) {
     for (let i = 0; i < exchanges.length; i++) {
         const ex = exchanges[i];
         if (ex.type === 'tool') {
@@ -2226,11 +2230,11 @@ function _buildExchangesInto(exchanges, target) {
             const assistantEl = _buildExchangeAssistantElement(last);
             if (assistantEl) {
                 target.appendChild(assistantEl);
-                if (last.assistant?.isComplete) finalizeAssistantElement(assistantEl, last.id);
+                if (last.assistant?.isComplete) finalizeAssistantElement(assistantEl, last.id, null, null, null, convRef);
             }
             continue;
         }
-        const el = buildExchangeElement(ex);
+        const el = buildExchangeElement(ex, convRef);
         if (el) target.appendChild(el);
     }
 }
@@ -2239,14 +2243,14 @@ function _buildExchangesInto(exchanges, target) {
  * Builds a single exchange DOM element (used for historical DOM building).
  * Similar to renderExchange but doesn't append — returns the element.
  */
-function buildExchangeElement(exchange) {
+function buildExchangeElement(exchange, convRef = null) {
     if (exchange.type === 'tool') {
         // A single tool exchange is a one-call strip; the turn's assistant text
         // rides after it as a sibling.
         const stripEl = _buildToolRunStripEl([exchange]);
         const assistantEl = _buildExchangeAssistantElement(exchange);
         if (!assistantEl) return stripEl;
-        if (exchange.assistant?.isComplete) finalizeAssistantElement(assistantEl, exchange.id);
+        if (exchange.assistant?.isComplete) finalizeAssistantElement(assistantEl, exchange.id, null, null, null, convRef);
         const fragment = document.createDocumentFragment();
         fragment.appendChild(stripEl);
         fragment.appendChild(assistantEl);
@@ -2320,9 +2324,9 @@ function buildExchangeElement(exchange) {
         if (aEmbed) _applyEmbedStatusAttrs(aEmbed, exchange.assistant.embedStatus || 'pending', exchange.assistant.embedError);
 
         if (exchange.assistant.isComplete) {
-            finalizeAssistantElement(assistantEl, exchange.id);
+            finalizeAssistantElement(assistantEl, exchange.id, null, null, null, convRef);
         }
-        
+
         // Return a DocumentFragment containing both elements as siblings
         const fragment = document.createDocumentFragment();
         fragment.appendChild(userEl);
@@ -5291,23 +5295,32 @@ function updateUsageDisplay(el, contextData, usageData = null, streamStats = nul
         if (displaySpan.title !== newTitle) {
             displaySpan.title = newTitle;
         }
-
-        updateOverallContext(contextData);
     }
 }
 
-async function updateOverallContext(contextData = null) {
+// chatId -> last real gateway context reading (never the char/4 estimate).
+const lastRealContext = new Map();
+
+// The pill shows the SELECTED conversation's usage. An explicit reading carries
+// its owning `chatId`; a background chat's reading is recorded, never painted.
+async function updateOverallContext(contextData = null, chatId = currentChatId) {
     if (!elements.overallContextProgressWrap) return;
 
-    // Authoritative-source guard: the last real gateway context reading for this
-    // chat. A real reading (from run.end / snapshot / a message's context) must
-    // never be overwritten by the char/4 estimate — the estimate ignores tool
-    // results and reasoning_content, so it's always lower and would clobber the
-    // true value. This was the freeze: a no-arg call after a real reading fell
-    // through to the estimate and painted a smaller number over the good one.
-    if (!window._lastRealContext) window._lastRealContext = new Map(); // chatId -> contextData
+    // Authoritative-source guard: the last real gateway context reading PER
+    // CHAT. A real reading (from run.end / snapshot) must never be overwritten
+    // by the char/4 estimate — the estimate ignores tool results and
+    // reasoning_content, so it's always lower and would clobber the true value.
+    // An explicit reading is filed under ITS chat: a background chat's run.end
+    // or attach snapshot is recorded and nothing is painted, because the pill
+    // shows the selected conversation only (#74).
+    if (contextData) {
+        if (!contextData.isEstimate && contextData.used_tokens != null) {
+            lastRealContext.set(chatId, contextData);
+        }
+        if (chatId !== currentChatId) return;
+    }
 
-    if (!contextData) {
+    if (!contextData || contextData.isEstimate) {
         // Post-BFF source of truth: the live conversation in activeConversations.
         // Find the LATEST exchange carrying a real gateway context (walk back —
         // the last exchange may be a tool/pending one without context yet).
@@ -5325,10 +5338,11 @@ async function updateOverallContext(contextData = null) {
 
         if (foundContext) {
             contextData = foundContext;
-        } else if (window._lastRealContext.has(currentChatId)) {
+            lastRealContext.set(currentChatId, foundContext);
+        } else if (lastRealContext.has(currentChatId)) {
             // No fresh real reading available — reuse the last real one rather
             // than degrade to the lossy estimate.
-            contextData = window._lastRealContext.get(currentChatId);
+            contextData = lastRealContext.get(currentChatId);
         } else {
             // Rough estimation from the in-memory exchanges (no gateway/API call).
             let textLength = 0;
@@ -5341,11 +5355,6 @@ async function updateOverallContext(contextData = null) {
                 contextData = { used_tokens: Math.ceil(textLength / 4), isEstimate: true };
             }
         }
-    }
-
-    // Record real readings so later no-arg/estimate calls can't regress the pill.
-    if (contextData && !contextData.isEstimate && contextData.used_tokens != null) {
-        window._lastRealContext.set(currentChatId, contextData);
     }
 
     // The wrapper is always visible via CSS, context-progress-wrap class handles display
@@ -5417,7 +5426,7 @@ function toggleContextDetailPop() {
     if (!tip || !wrap) return;
     if (tip.matches(':popover-open')) { _hideContextTooltip(tip); return; }
     // Refresh content from the authoritative last real reading on open.
-    tip.innerHTML = buildContextDetailHtml(window._lastRealContext?.get(currentChatId) || null);
+    tip.innerHTML = buildContextDetailHtml(lastRealContext.get(currentChatId) || null);
     tip.showPopover();
     positionContextTooltip(tip, wrap);
 }
