@@ -421,16 +421,19 @@ function attachRunnerEvents(chatId) {
     });
 }
 
-// ---- delegated VS Code work: composer activity bar + sidebar dot ----
+// ---- delegated VS Code work: floating status dot + sidebar dot ----
 // Per-conversation summaries arrive from the attach snapshot (snap.agentTasks)
 // and live `agent.task` (transitions) / `agent.activity` (heartbeat) events.
-// The sidebar dot renders for every conversation; the chip row + popover only
-// for the current one. No backend polling — freshness is a local clock.
+// The sidebar dot renders for every conversation; the float only for the
+// current one, and only while it has something LIVE to show (running, waiting,
+// stalled, failed) — a finished task never keeps the dot alive. No backend
+// polling — freshness is a local clock.
 const AGENT_TASK_SUMMARIES = new Map(); // chatId → { count, state, tasks? } | null
 const AGENT_TASK_FRESH_MS = 90000;
 const AGENT_TASK_DONE_FADE_MS = 10 * 60 * 1000;
-const AGENT_TASK_DISMISSED = new Set(); // done task ids dismissed for this page
+const AGENT_TASK_DISMISSED = new Set(); // task ids dismissed for this page
 let _agentClockTimer = null;
+let _agentFloatHiddenUntilEvent = false; // manual dismiss → hide until a new qualifying event
 
 function _agentNormalizeSummary(summary) {
     if (!summary || typeof summary !== 'object') return null;
@@ -450,13 +453,6 @@ function _agentFresh(task) {
     if (_agentStateOf(task) !== 'running') return false;
     const at = Date.parse(task.lastActivityAt || '');
     return Number.isFinite(at) && (Date.now() - at) < AGENT_TASK_FRESH_MS;
-}
-
-function _agentBadgeStatus(state, fresh) {
-    if (state === 'running') return fresh ? 'connecting' : 'online';
-    if (state === 'waiting') return 'away';
-    if (state === 'stalled') return 'offline';
-    return 'idle';
 }
 
 function _agentFormatDuration(ms) {
@@ -499,37 +495,6 @@ function _agentTasksFor(chatId) {
     });
 }
 
-function _agentChipData(tasks) {
-    const buckets = { running: [], waiting: [], stalled: [], done: [] };
-    for (const t of tasks) buckets[_agentStateOf(t)].push(t);
-    const chips = [];
-    if (buckets.running.length) {
-        const starts = buckets.running
-            .map(t => Date.parse(t.startedAt || ''))
-            .filter(Number.isFinite);
-        const longest = starts.length ? _agentFormatDuration(Date.now() - Math.min(...starts)) : '';
-        const fresh = buckets.running.some(_agentFresh);
-        const n = buckets.running.length;
-        chips.push({
-            state: 'running',
-            fresh,
-            status: _agentBadgeStatus('running', fresh),
-            label: `${n} running${longest ? ` · longest ${longest}` : ''}`
-        });
-    }
-    const simple = [
-        ['waiting', 'waiting'],
-        ['stalled', 'stalled'],
-        ['done', 'done']
-    ];
-    for (const [state, word] of simple) {
-        const n = buckets[state].length;
-        if (!n) continue;
-        chips.push({ state, fresh: false, status: _agentBadgeStatus(state, false), label: `${n} ${word}` });
-    }
-    return chips;
-}
-
 function _agentSidebarState(summary) {
     if (!summary) return 'none';
     if (!Array.isArray(summary.tasks)) {
@@ -558,9 +523,15 @@ const AGENT_DOT_TITLES = {
 };
 
 function _setAgentSummary(chatId, summary) {
-    AGENT_TASK_SUMMARIES.set(chatId, _agentNormalizeSummary(summary));
+    const prev = AGENT_TASK_SUMMARIES.get(chatId);
+    const next = _agentNormalizeSummary(summary);
+    AGENT_TASK_SUMMARIES.set(chatId, next);
+    // A NEW qualifying task re-shows a float the user dismissed; a heartbeat
+    // for something already known must not undo that dismiss.
+    const liveIds = s => JSON.stringify((s?.tasks || []).map(t => t.id).filter(id => !AGENT_TASK_DISMISSED.has(id)));
+    if (chatId === currentChatId && liveIds(prev) !== liveIds(next)) _agentFloatHiddenUntilEvent = false;
     _updateSidebarAgentDot(chatId);
-    if (chatId === currentChatId) _renderAgentBar();
+    if (chatId === currentChatId) _renderAgentFloat();
 }
 
 function _updateSidebarAgentDot(chatId) {
@@ -599,19 +570,6 @@ function _agentMetaLine(task) {
     const started = Date.parse(task.startedAt || '');
     const elapsed = Number.isFinite(started) ? _agentFormatDuration(Date.now() - started) : '';
     return [task.model, task.repo, elapsed].filter(Boolean).join(' · ');
-}
-
-function _openAgentBoardTask(task) {
-    const origin = getMcpServerOrigin();
-    if (!origin) {
-        console.warn('[agent-board] no MCP origin configured — cannot open the board');
-        return;
-    }
-    const url = new URL('/agents', origin);
-    if (task.host) url.searchParams.set('host', task.host);
-    if (task.session) url.searchParams.set('session', task.session);
-    if (task.chat) url.searchParams.set('chat', task.chat);
-    _openToolUi({ mode: 'preview', label: 'Agents board', url: url.toString(), trusted: true });
 }
 
 function _agentActionButton(label, onClick) {
@@ -654,14 +612,18 @@ function _agentRowEl(task) {
     const actions = document.createElement('div');
     actions.className = 'agent-activity-task-actions';
     if (!task.legacy) {
-        if (state === 'done') {
-            actions.appendChild(_agentActionButton('Dismiss', () => {
-                AGENT_TASK_DISMISSED.add(task.id);
-                _renderAgentBar();
-                _updateSidebarAgentDot(currentChatId);
-            }));
-        }
-        actions.appendChild(_agentActionButton('Open in VS Code', () => _openAgentBoardTask(task)));
+        // Stalled/running rows are dismissable too: a task whose host went away
+        // never reaches a terminal state, and the dot must not stick on it.
+        // A dismiss that clears the last live task hides the whole float.
+        actions.appendChild(_agentActionButton('Dismiss', () => {
+            AGENT_TASK_DISMISSED.add(task.id);
+            if (!_agentFloatHasLiveTasks()) {
+                _agentFloatHiddenUntilEvent = true;
+                _setAgentFloatOpen(false);
+            }
+            _renderAgentFloat();
+            _updateSidebarAgentDot(currentChatId);
+        }));
     }
 
     row.append(dot, body, actions);
@@ -674,53 +636,103 @@ function _renderAgentPopoverList(tasks) {
     listEl.replaceChildren(...tasks.map(_agentRowEl));
 }
 
-function _renderAgentBar() {
-    const bar = document.getElementById('agent-activity');
-    const chipsEl = document.getElementById('agent-activity-chips');
-    const listEl = document.getElementById('agent-activity-list');
-    if (!bar || !chipsEl || !listEl) return;
-    const tasks = _agentTasksFor(currentChatId);
-    if (!tasks.length) {
-        bar.hidden = true;
-        chipsEl.replaceChildren();
-        listEl.replaceChildren();
+// Priority of what the float's single dot reports: needs-the-user beats broken,
+// beats working. `done` is deliberately absent — it never keeps the dot alive.
+const AGENT_FLOAT_PRIORITY = ['waiting', 'failed', 'stalled', 'running'];
+
+function _agentFloatState(tasks) {
+    let best = null;
+    for (const t of tasks) {
+        const state = _agentStateOf(t);
+        const rank = state === 'done' && t.status === 'failed' ? 'failed' : state;
+        if (!AGENT_FLOAT_PRIORITY.includes(rank)) continue;
+        if (!best || AGENT_FLOAT_PRIORITY.indexOf(rank) < AGENT_FLOAT_PRIORITY.indexOf(best)) best = rank;
+    }
+    return best;
+}
+
+function _agentFloatTasks() {
+    if (_agentFloatHiddenUntilEvent) return [];
+    const live = _agentTasksFor(currentChatId).filter(t => _agentFloatState([t]));
+    return live;
+}
+
+function _agentFloatHasLiveTasks() {
+    return _agentFloatState(_agentTasksFor(currentChatId)) !== null;
+}
+
+function _setAgentFloatOpen(open) {
+    const float = document.getElementById('agent-float');
+    const panel = document.getElementById('agent-float-panel');
+    const trigger = document.getElementById('agent-float-trigger');
+    if (!float || !panel || !trigger) return;
+    panel.hidden = !open;
+    trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+    float.classList.toggle('is-open', open);
+    if (open) _renderAgentPopoverList(_agentTasksFor(currentChatId));
+}
+
+function _renderAgentFloat() {
+    const float = document.getElementById('agent-float');
+    const countEl = document.getElementById('agent-float-count');
+    if (!float || !countEl) return;
+    const all = _agentTasksFor(currentChatId);
+    const live = _agentFloatTasks();
+    const state = _agentFloatState(all);
+    if (!live.length) {
+        float.hidden = true;
+        _setAgentFloatOpen(false);
+        document.getElementById('agent-activity-list')?.replaceChildren();
         _syncAgentClock();
         return;
     }
-    bar.hidden = false;
-    chipsEl.replaceChildren();
-    for (const chip of _agentChipData(tasks)) {
-        const wrap = document.createElement('nui-button');
-        wrap.setAttribute('variant', 'ghost');
-        wrap.dataset.agentChip = chip.state;
-        const inner = document.createElement('button');
-        inner.type = 'button';
-        const badge = document.createElement('nui-badge');
-        badge.setAttribute('status', chip.status);
-        badge.dataset.agentChipBadge = '1';
-        badge.textContent = chip.label;
-        inner.appendChild(badge);
-        wrap.appendChild(inner);
-        inner.addEventListener('click', () => _toggleAgentPopover());
-        chipsEl.appendChild(wrap);
+    float.hidden = false;
+    float.dataset.state = _agentFresh(live[0]) && state === 'running' ? 'running-fresh' : state;
+    const n = live.length;
+    countEl.hidden = n <= 1;
+    countEl.textContent = n > 1 ? String(n) : '';
+    const sub = document.getElementById('agent-float-panel-sub');
+    if (sub) sub.textContent = n === 1 ? 'this conversation' : `${n} tasks · this conversation`;
+    const summary = document.getElementById('agent-float-panel-summary');
+    if (summary) {
+        const running = all.filter(t => ['running', 'running-fresh'].includes(_agentStateOf(t))).length;
+        summary.textContent = running ? `${running} running${all.length > running ? ` · ${all.length} shown` : ''}` : `${all.length} shown`;
     }
-    _renderAgentPopoverList(tasks);
+    const boardLink = document.getElementById('agent-float-board-link');
+    if (boardLink) {
+        const origin = getMcpServerOrigin();
+        boardLink.hidden = !origin;
+        if (origin) boardLink.href = new URL('/agents', origin).toString();
+    }
+    if (float.classList.contains('is-open')) _renderAgentPopoverList(all);
     _syncAgentClock();
 }
 
-function _toggleAgentPopover() {
-    const pop = document.getElementById('agent-activity-popover');
-    if (!pop) return;
-    if (pop.isOpen()) pop.hide(); else pop.show();
+function _toggleAgentFloat() {
+    const float = document.getElementById('agent-float');
+    if (!float) return;
+    _setAgentFloatOpen(!float.classList.contains('is-open'));
 }
 
 function initAgentActivityUi() {
-    const pop = document.getElementById('agent-activity-popover');
-    const closeBtn = document.getElementById('agent-activity-popover-close');
-    if (closeBtn) {
-        closeBtn.querySelector('button')?.addEventListener('click', () => pop?.hide());
-    }
-    _renderAgentBar();
+    const closeBtn = document.getElementById('agent-float-close')?.querySelector('button');
+    closeBtn?.addEventListener('click', () => _setAgentFloatOpen(false));
+    document.getElementById('agent-float-trigger')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        _toggleAgentFloat();
+    });
+    document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        const float = document.getElementById('agent-float');
+        if (float?.classList.contains('is-open')) _setAgentFloatOpen(false);
+    });
+    document.addEventListener('click', (e) => {
+        const float = document.getElementById('agent-float');
+        if (!float?.classList.contains('is-open')) return;
+        if (float.contains(e.target)) return;
+        _setAgentFloatOpen(false);
+    });
+    _renderAgentFloat();
 }
 
 function _syncAgentClock() {
@@ -734,30 +746,29 @@ function _syncAgentClock() {
 }
 
 function _tickAgentClock() {
-    const tasks = _agentTasksFor(currentChatId);
-    if (!tasks.length) { _renderAgentBar(); return; }
-    const chipsEl = document.getElementById('agent-activity-chips');
-    const listEl = document.getElementById('agent-activity-list');
-    if (!chipsEl || !listEl) return;
-    const chips = _agentChipData(tasks);
-    const chipEls = [...chipsEl.querySelectorAll('[data-agent-chip]')];
-    if (chipEls.length !== chips.length) { _renderAgentBar(); return; }
-    for (const chip of chips) {
-        const el = chipsEl.querySelector(`[data-agent-chip="${chip.state}"]`);
-        if (!el) { _renderAgentBar(); return; }
-        const badge = el.querySelector('[data-agent-chip-badge]');
-        if (badge) {
-            badge.setAttribute('status', chip.status);
-            if (badge.textContent !== chip.label) badge.textContent = chip.label;
-        }
+    const all = _agentTasksFor(currentChatId);
+    if (!all.length) { _renderAgentFloat(); return; }
+    const live = _agentFloatTasks();
+    const float = document.getElementById('agent-float');
+    if (!float) return;
+    const state = _agentFloatState(all);
+    const wantHidden = !live.length;
+    if (float.hidden !== wantHidden) { _renderAgentFloat(); return; }
+    if (!wantHidden) {
+        const next = _agentFresh(live[0]) && state === 'running' ? 'running-fresh' : state;
+        if (float.dataset.state !== next) float.dataset.state = next;
+        const countEl = document.getElementById('agent-float-count');
+        if (countEl && countEl.hidden !== (live.length <= 1)) { _renderAgentFloat(); return; }
     }
+    const listEl = document.getElementById('agent-activity-list');
+    if (!listEl || !float.classList.contains('is-open')) return;
     const rowEls = [...listEl.querySelectorAll('[data-agent-task-id]')];
-    if (rowEls.length !== tasks.length) { _renderAgentBar(); return; }
-    for (const task of tasks) {
+    if (rowEls.length !== all.length) { _renderAgentPopoverList(all); return; }
+    for (const task of all) {
         const row = rowEls.find(r => r.dataset.agentTaskId === task.id);
-        if (!row) { _renderAgentBar(); return; }
-        const state = _agentStateOf(task);
-        row.dataset.state = _agentFresh(task) ? 'running-fresh' : state;
+        if (!row) { _renderAgentPopoverList(all); return; }
+        const st = _agentStateOf(task);
+        row.dataset.state = _agentFresh(task) ? 'running-fresh' : st;
         const meta = row.querySelector('.agent-activity-task-meta');
         if (meta) meta.textContent = _agentMetaLine(task);
         const last = row.querySelector('.agent-activity-task-last');

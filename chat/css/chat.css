@@ -1619,72 +1619,222 @@ nui-code pre {
     font-size: 0.8125rem;
 }
 
-/* Delegated VS Code work (agent-tasks): chip row in flow above the composer,
-   task popover anchored above it, and a state dot on the sidebar chat row. */
-.agent-activity {
-    display: flex;
-    align-items: center;
-    gap: var(--nui-space-half);
-    flex-wrap: wrap;
-    padding: var(--nui-space-half) var(--composer-pad-inline, 1.5rem) 0;
+/* Delegated VS Code work (agent-tasks): a quiet floating status dot in the chat
+   pane's top-right gutter, an anchored task panel under it, and a state dot on
+   the sidebar chat row. Overlay only — it never takes layout space. */
+.agent-float {
+    position: absolute;
+    top: calc(var(--nui-space) * 0.75);
+    right: calc(var(--nui-space) * 1.75);
+    z-index: 20;
+    width: max-content;
 }
 
-.agent-activity[hidden] {
+.agent-float[hidden] {
     display: none;
 }
 
-.agent-activity-chips {
+/* Collapsed state: our own native button (nui-button is uppercase with a 6rem min-width). */
+.agent-float > .agent-float-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    width: max-content;
+    height: 1.625rem;
+    padding: 0 0.5rem;
+    border-radius: 999px;
+    background: var(--color-shade2);
+    color: var(--text-color);
+    border: 1px solid var(--border-shade2);
+    box-shadow: 0 0.0625rem 0.375rem rgba(0, 0, 0, 0.2);
+    font: inherit;
+    cursor: pointer;
+}
+
+.agent-float > .agent-float-trigger:hover,
+.agent-float > .agent-float-trigger:focus-visible,
+.agent-float.is-open > .agent-float-trigger {
+    background: var(--color-shade3, var(--color-shade2));
+    border-color: var(--border-shade3, var(--border-shade2));
+}
+
+.agent-float-icon {
+    flex: none;
+    display: block;
+}
+
+.agent-float-dot {
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    flex: none;
+    background: var(--color-shade5);
+}
+
+.agent-float[data-state='running'] .agent-float-dot {
+    background: var(--palette-activate);
+    animation: agent-dot-pulse 1.2s ease-in-out infinite;
+}
+
+.agent-float[data-state='running-fresh'] .agent-float-dot {
+    background: var(--palette-activate);
+    animation: agent-dot-pulse 0.9s ease-in-out infinite;
+}
+
+.agent-float[data-state='waiting'] .agent-float-dot {
+    background: var(--palette-mark);
+}
+
+.agent-float[data-state='stalled'] .agent-float-dot,
+.agent-float[data-state='failed'] .agent-float-dot {
+    background: var(--palette-alert);
+}
+
+.agent-float-count {
+    font-size: var(--font-size-xsmall);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-color-dim);
+    line-height: 1;
+}
+
+.agent-float-count[hidden] {
+    display: none;
+}
+
+.agent-float[data-state='waiting'] .agent-float-count,
+.agent-float[data-state='stalled'] .agent-float-count,
+.agent-float[data-state='failed'] .agent-float-count {
+    color: var(--text-color);
+}
+
+/* Expanded state: compact panel anchored under the dot, right-aligned. */
+.agent-float-panel {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 8px);
+    width: min(21rem, calc(100vw - 48px));
+    max-height: min(70vh, 34rem);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    background: var(--color-shade2);
+    color: var(--text-color);
+    border: 1px solid var(--border-shade3);
+    border-radius: var(--border-radius2);
+    box-shadow:
+        0 0.75rem 2rem color-mix(in srgb, black 55%, transparent),
+        0 0.125rem 0.5rem var(--shadow-color);
+}
+
+.agent-float-panel[hidden] {
+    display: none;
+}
+
+.agent-float-panel-head {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     gap: var(--nui-space-half);
-    flex-wrap: wrap;
+    padding: 0.625rem 0.75rem 0.625rem 1rem;
+    background: var(--color-shade3);
+    border-bottom: 1px solid var(--border-shade3);
+    color: var(--text-color-dim);
+    font-size: var(--font-size-xsmall);
 }
 
-.agent-activity-more-label {
-    text-transform: none;
-    letter-spacing: normal;
+.agent-float-panel-head strong {
+    color: var(--text-color);
+    font-weight: 600;
+    font-size: var(--font-size-small, 0.875rem);
+    white-space: nowrap;
 }
 
-.agent-activity-panel {
-    display: flex;
-    flex-direction: column;
-    gap: var(--nui-space-half);
-    min-width: min(28rem, 76vw);
-    max-width: 42rem;
+.agent-float-panel-sub {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-color-dim);
+    font-size: var(--font-size-xsmall);
 }
 
-.agent-activity-panel-head {
+.agent-float-panel-head nui-button {
+    flex: none;
+    margin-left: auto;
+}
+
+.agent-float-panel-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+}
+
+.agent-float-panel-foot {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--nui-space-half);
-    color: var(--text-color-dim);
+    padding: 0.5rem 1rem;
+    background: var(--color-shade3);
+    border-top: 1px solid var(--border-shade3);
     font-size: var(--font-size-xsmall);
+    color: var(--text-color-dim);
+}
+
+.agent-float-panel-summary {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.agent-float-board-link {
+    flex: none;
+    color: var(--color-highlight);
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.agent-float-board-link:hover,
+.agent-float-board-link:focus-visible {
+    text-decoration: underline;
+}
+
+.agent-float-board-link[hidden] {
+    display: none;
 }
 
 .agent-activity-list {
     display: flex;
     flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.75rem 1rem 1rem;
 }
 
 .agent-activity-task {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: var(--nui-space-half);
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+        'dot body'
+        'actions actions';
+    gap: 0.5rem 0.625rem;
     align-items: start;
-    padding: var(--nui-space-half) 0;
-    border-top: thin solid var(--border-shade2);
-}
-
-.agent-activity-task:first-child {
-    border-top: none;
+    padding: 0.625rem 0.75rem;
+    background: var(--color-shade1);
+    border: 1px solid var(--border-shade3);
+    border-radius: var(--border-radius2);
 }
 
 .agent-activity-task-dot {
+    grid-area: dot;
     width: 0.5rem;
     height: 0.5rem;
     border-radius: 50%;
-    margin-top: 0.45rem;
+    margin-top: 0.4rem;
     background: var(--color-shade5);
 }
 
@@ -1713,6 +1863,7 @@ nui-code pre {
 }
 
 .agent-activity-task-body {
+    grid-area: body;
     display: flex;
     flex-direction: column;
     gap: 0.15rem;
@@ -1739,10 +1890,11 @@ nui-code pre {
 }
 
 .agent-activity-task-actions {
+    grid-area: actions;
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    gap: var(--nui-space-quarter);
+    gap: 0.5rem;
     flex-wrap: wrap;
 }
 
@@ -1776,8 +1928,23 @@ nui-code pre {
 
 @media (prefers-reduced-motion: reduce) {
     .agent-activity-task[data-state='running-fresh'] .agent-activity-task-dot,
-    .chat-history-item-agent[data-state='running-fresh'] {
+    .chat-history-item-agent[data-state='running-fresh'],
+    .agent-float[data-state='running'] .agent-float-dot,
+    .agent-float[data-state='running-fresh'] .agent-float-dot {
         animation: none;
+    }
+}
+
+/* Narrow viewports: keep the dot clear of the header toggle and the panel
+   inside the viewport and clear of the composer. */
+@media (max-width: 37.5rem) {
+    .agent-float {
+        right: calc(var(--nui-space) * 1.5);
+    }
+
+    .agent-float-panel {
+        width: min(21rem, calc(100vw - 48px));
+        max-height: min(20rem, 45vh);
     }
 }
 

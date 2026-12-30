@@ -313,6 +313,32 @@
                 <!-- Main Chat Area -->
                 <div class="chat-main">
                     <div class="chat-pane">
+                        <!-- Delegated VS Code work: quiet floating status dot in the top-right
+                             gutter, overlay only (never pushes the chat or composer layout).
+                             State and events live in chat.js (_renderAgentFloat). -->
+                        <div class="agent-float" id="agent-float" data-state="running" hidden>
+                            <button type="button" id="agent-float-trigger" class="agent-float-trigger" aria-label="Delegated agent tasks" aria-expanded="false" aria-haspopup="true">
+                                <svg class="agent-float-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.75v2"/><rect x="2.75" y="4.25" width="10.5" height="8" rx="2.25"/><path d="M1 7.75v2M15 7.75v2"/><circle cx="5.9" cy="8.25" r=".6" fill="currentColor"/><circle cx="10.1" cy="8.25" r=".6" fill="currentColor"/><path d="M6 10.5h4"/></svg>
+                                <span class="agent-float-dot" aria-hidden="true"></span>
+                                <span class="agent-float-count" id="agent-float-count" hidden></span>
+                            </button>
+                            <div class="agent-float-panel" id="agent-float-panel" role="dialog" aria-label="Delegated agent tasks" hidden>
+                                <header class="agent-float-panel-head">
+                                    <strong>Delegated agents</strong>
+                                    <span class="agent-float-panel-sub" id="agent-float-panel-sub"></span>
+                                    <nui-button variant="icon" id="agent-float-close" class="icon-only" title="Close">
+                                        <button type="button" aria-label="Close"><nui-icon name="close" decorative></nui-icon></button>
+                                    </nui-button>
+                                </header>
+                                <div class="agent-float-panel-body">
+                                    <div class="agent-activity-list" id="agent-activity-list"></div>
+                                </div>
+                                <footer class="agent-float-panel-foot">
+                                    <span class="agent-float-panel-summary" id="agent-float-panel-summary"></span>
+                                    <a class="agent-float-board-link" id="agent-float-board-link" target="_blank" rel="noopener" hidden>Open board ↗</a>
+                                </footer>
+                            </div>
+                        </div>
                         <!-- Messages Area -->
                         <div class="chat-messages" id="messages">
                             <!-- Welcome message is managed dynamically per container -->
@@ -361,24 +387,8 @@
                                     </nui-button>
                                 </div>
                             </div>
-                            <!-- Delegated VS Code work: chip row + task popover, in flow right above the composer -->
-                            <div class="agent-activity" id="agent-activity" role="status" aria-live="polite" hidden>
-                                <div class="agent-activity-chips" id="agent-activity-chips"></div>
-                                <nui-button id="agent-activity-trigger" variant="ghost" class="agent-activity-more" title="Show delegated agent tasks">
-                                    <button type="button" aria-label="Show delegated agent tasks"><span class="agent-activity-more-label">agents</span><nui-icon name="unfold_less" decorative></nui-icon></button>
-                                </nui-button>
-                            </div>
-                            <nui-popover id="agent-activity-popover" for="agent-activity-trigger" placement="top" aria-label="Delegated agent tasks">
-                                <div class="agent-activity-panel">
-                                    <header class="agent-activity-panel-head">
-                                        <strong>Delegated agents · this conversation</strong>
-                                        <nui-button variant="icon" id="agent-activity-popover-close" title="Close">
-                                            <button type="button" aria-label="Close"><nui-icon name="close" decorative></nui-icon></button>
-                                        </nui-button>
-                                    </header>
-                                    <div class="agent-activity-list" id="agent-activity-list"></div>
-                                </div>
-                            </nui-popover>
+                            <!-- Delegated VS Code work: a quiet floating dot in the chat pane's
+                                 top-right gutter (see #agent-float, moved out of the composer flow). -->
                             <!-- Input Row -->
                             <div class="input-row">
                                 <div id="overall-context-progress-wrap" class="context-progress-wrap">
