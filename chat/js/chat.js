@@ -1227,14 +1227,15 @@ function _toolRunRememberOpen(open) {
     localStorage.setItem(TOOL_RUN_OPEN_KEY, open ? 'true' : 'false');
 }
 
-// Expand/collapse: collapsed until the user toggles any chain bubble. That
-// choice is remembered globally and every new or rebuilt strip starts from it.
+// Expand/collapse: collapsed until the user toggles any chain bubble. The
+// remembered choice is read ONCE, when the strip is built; updates after that
+// keep the strip's own live state and never re-read storage or the run status.
 function _toolRunApplyDefaultOpen(state) {
     const details = state.detailsEl;
     if (!details) return false;
-    const want = state.open !== null ? state.open : _toolRunRememberedOpen();
-    if (details.open === want) return false;
-    details.open = want;
+    if (state.open === null) state.open = _toolRunRememberedOpen();
+    if (details.open === state.open) return false;
+    details.open = state.open;
     return true;
 }
 
@@ -1423,6 +1424,9 @@ function _toolRunBuildDom(state, chatId) {
         state.open = !details.open;
         _toolRunRememberOpen(state.open);
         setTimeout(() => _toolRunAfterHeightChange(state), 0);
+    });
+    details.addEventListener('toggle', () => {
+        state.open = details.open;
     });
 
     _toolRunApplyDefaultOpen(state);
