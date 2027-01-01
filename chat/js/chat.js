@@ -1172,7 +1172,7 @@ function _toolRunState(opts = {}) {
         bodyEl: null,
         exchanges: [],
         rows: new Map(),
-        open: null,             // user override; null → default (error opens)
+        open: null,             // user override; null → remembered global setting
         running: !!opts.running,
         startTime: typeof opts.startTime === 'number' ? opts.startTime : Date.now(),
         durationMs: typeof opts.durationMs === 'number' ? opts.durationMs : null,
@@ -1217,12 +1217,22 @@ function _toolRunRecount(state) {
     state.el?.classList.toggle('err', state.errorCount > 0);
 }
 
-// Expand/collapse default: running = collapsed, done = collapsed, error = open.
-// A user toggle (state.open) wins until the strip is rebuilt.
+const TOOL_RUN_OPEN_KEY = 'tool-run-open';
+
+function _toolRunRememberedOpen() {
+    return localStorage.getItem(TOOL_RUN_OPEN_KEY) === 'true';
+}
+
+function _toolRunRememberOpen(open) {
+    localStorage.setItem(TOOL_RUN_OPEN_KEY, open ? 'true' : 'false');
+}
+
+// Expand/collapse: collapsed until the user toggles any chain bubble. That
+// choice is remembered globally and every new or rebuilt strip starts from it.
 function _toolRunApplyDefaultOpen(state) {
     const details = state.detailsEl;
     if (!details) return false;
-    const want = state.open !== null ? state.open : state.errorCount > 0;
+    const want = state.open !== null ? state.open : _toolRunRememberedOpen();
     if (details.open === want) return false;
     details.open = want;
     return true;
@@ -1411,8 +1421,11 @@ function _toolRunBuildDom(state, chatId) {
     // on the next task.
     summary.addEventListener('click', () => {
         state.open = !details.open;
+        _toolRunRememberOpen(state.open);
         setTimeout(() => _toolRunAfterHeightChange(state), 0);
     });
+
+    _toolRunApplyDefaultOpen(state);
 
     return el;
 }
