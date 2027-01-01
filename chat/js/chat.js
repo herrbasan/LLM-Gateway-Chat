@@ -214,6 +214,31 @@ const runnerViews = new Map(); // chatId -> { es, streaming: { exchangeId, el, c
 // ============================================
 const _contextReports = new Map(); // chatId -> { history: [], retirements: {} }
 
+// ============================================
+// §Thinking-block open state — per conversation, in memory only.
+// Default collapsed. A block the USER toggled sets this chat's preference,
+// and every block rendered afterwards in that chat (bubble, tool-chain
+// step, stream, snapshot rebuild) starts from it. Nothing but the user
+// toggle writes here: streaming updates mutate an existing block in place
+// and never re-read it, so they cannot snap an open block shut.
+// ============================================
+const _thinkingOpenPref = new Map(); // chatId -> true (open) | false (collapsed)
+
+function _thinkingBlockClass(chatId) {
+    const id = chatId || currentChatId;
+    return _thinkingOpenPref.get(id) === true ? 'thinking-block' : 'thinking-block collapsed';
+}
+
+// The chat a thinking block belongs to: the block's or bubble's own stamp first
+// (history blocks are built before they are in the DOM), then its container.
+function _thinkingChatId(el) {
+    const bubble = el?.closest('.chat-message');
+    return el?.dataset?.chatId
+        || bubble?.dataset.chatId
+        || bubble?.closest('.conversation-container')?.dataset.chatId
+        || currentChatId;
+}
+
 function _stashContextReport(chatId, { history, retirements }) {
     const entry = _contextReports.get(chatId) || { history: [], retirements: {} };
     if (history) entry.history = history;
@@ -817,6 +842,7 @@ function _runnerRunStart(chatId, d) {
     if (!s.el) {
         s.el = createAssistantElement(s.exchangeId || 'inflight', formatHeaderTimestamp(Date.now()), d.model || '');
         s.el.dataset.isStreaming = 'true';
+        s.el.dataset.chatId = chatId;
         _vsAppendMessage(container, s.el);
     }
     s.content = '';
@@ -1105,6 +1131,7 @@ function _runnerResumeInflight(chatId, inFlight) {
     s.exchangeId = lastEx?.id || 'inflight';
     s.el = createAssistantElement(s.exchangeId, formatHeaderTimestamp(inFlight.timestamp), inFlight.model || '');
     s.el.dataset.isStreaming = 'true';
+    s.el.dataset.chatId = chatId;
     _vsAppendMessage(container, s.el);
     s.content = inFlight.content || '';
     s.reasoningContent = inFlight.reasoning_content || '';
@@ -1347,9 +1374,10 @@ function _toolRunRenderLinks(state) {
     state.el?.classList.toggle('has-links', wrap.childElementCount > 0);
 }
 
-function _toolRunBuildDom(state) {
+function _toolRunBuildDom(state, chatId) {
     const el = document.createElement('div');
     el.className = 'chat-message tool tool-run';
+    if (chatId) el.dataset.chatId = chatId;
 
     const accordion = document.createElement('nui-accordion');
     accordion.setAttribute('no-animation', '');
@@ -1483,11 +1511,12 @@ function _toolRunRefreshRow(state, exchange) {
 // as a bubble's thoughts, dim, no chat header, no action icons).
 let _toolRunThoughtsSeq = 0;
 
-function _toolRunThoughtsEl(reasoning) {
+function _toolRunThoughtsEl(reasoning, chatId) {
     const id = `thinking-step-${++_toolRunThoughtsSeq}`;
     const block = document.createElement('div');
-    block.className = 'thinking-block collapsed tool-run-step-thoughts';
+    block.className = _thinkingBlockClass(chatId) + ' tool-run-step-thoughts';
     block.id = id;
+    if (chatId) block.dataset.chatId = chatId;
 
     const header = document.createElement('div');
     header.className = 'thinking-header';
@@ -1513,7 +1542,7 @@ function _toolRunThoughtsEl(reasoning) {
 
 // A step is the interim assistant output of a hop that ended in tool_calls:
 // its text line and/or its Thoughts block, rendered dim inside the strip body.
-function _toolRunAddStep(state, step) {
+function _toolRunAddStep(state, step, chatId) {
     const text = typeof step === 'string' ? step : (step?.text || '').trim();
     const reasoning = typeof step === 'string' ? '' : (step?.reasoning || '');
     if (!text && !reasoning) return;
@@ -1525,7 +1554,7 @@ function _toolRunAddStep(state, step) {
         textEl.textContent = text;
         line.appendChild(textEl);
     }
-    if (reasoning) line.appendChild(_toolRunThoughtsEl(reasoning));
+    if (reasoning) line.appendChild(_toolRunThoughtsEl(reasoning, chatId));
     state.bodyEl?.appendChild(line);
 }
 
@@ -1554,7 +1583,7 @@ function _toolRunFlushPendingSteps(chatId, s) {
     s.pendingSteps = [];
     const container = getOrCreateContainer(chatId);
     const state = _toolRunEnsureLive(chatId, s, container);
-    for (const text of steps) _toolRunAddStep(state, text);
+    for (const text of steps) _toolRunAddStep(state, text, chatId);
     _toolRunRenderHead(state);
     _toolRunRenderLinks(state);
     _toolRunAfterHeightChange(state);
@@ -1565,7 +1594,7 @@ function _toolRunFlushPendingSteps(chatId, s) {
 function _toolRunEnsureLive(chatId, s, container) {
     if (s.toolRun) return s.toolRun;
     const state = _toolRunState({ running: true, startTime: Date.now() });
-    _toolRunBuildDom(state);
+    _toolRunBuildDom(state, chatId);
     _toolRunRenderHead(state);
     _vsAppendMessage(container, state.el);
     _toolRunStartTimer(state);
@@ -1743,7 +1772,7 @@ function _buildToolRunStripEl(exchanges, opts = {}) {
         durationMs,
         currentTool: running ? _toolRunDisplayName(last) : ''
     });
-    _toolRunBuildDom(state);
+    _toolRunBuildDom(state, opts.chatId);
     let prevTs = opts.prevTimestamp;
     for (const ex of exchanges) {
         if (typeof ex.tool.durationMs !== 'number'
@@ -1751,7 +1780,7 @@ function _buildToolRunStripEl(exchanges, opts = {}) {
             ex.tool.durationMs = ex.timestamp - prevTs;
         }
         prevTs = ex.timestamp;
-        if (ex.step?.text || ex.step?.reasoning) _toolRunAddStep(state, ex.step);
+        if (ex.step?.text || ex.step?.reasoning) _toolRunAddStep(state, ex.step, opts.chatId);
         _toolRunAddRow(state, ex);
     }
     _toolRunRecount(state);
@@ -2202,7 +2231,7 @@ function _openToolUi(action) {
 
 // ============================================
 // The assistant text attached to a tool exchange renders AFTER the strip.
-function _buildExchangeAssistantElement(exchange) {
+function _buildExchangeAssistantElement(exchange, convRef = null) {
     if (!exchange?.assistant || (!exchange.assistant.content && !exchange.assistant.isStreaming)) return null;
     const cleanedContent = stripExtraTimestamps(exchange.assistant.content);
     const assistantParsed = parseTimestamp(cleanedContent);
@@ -2210,6 +2239,9 @@ function _buildExchangeAssistantElement(exchange) {
     const tsMs = (vers.length > 0 && vers[exchange.assistant?.currentVersion || 0]?.timestamp) || exchange.timestamp || Date.now();
     const assistantTimestamp = assistantParsed.timestamp || new Date(tsMs).toISOString().slice(0, 16).replace('T', ' @ ');
     const assistantEl = createAssistantElement(exchange.id, assistantTimestamp, exchange.model);
+    // A history bubble is built detached from the DOM, so the chat its
+    // thinking-block preference belongs to must be named, not inferred.
+    if (convRef?.sessionId) assistantEl.dataset.chatId = convRef.sessionId;
     if (exchange._asstMsgId) assistantEl.dataset.messageId = exchange._asstMsgId;
     const tsLen = exchange.assistant.content.length - assistantParsed.cleanContent.length;
     if (tsLen > 0) {
@@ -2236,9 +2268,9 @@ function _buildExchangesInto(exchanges, target, convRef = null) {
             }
             i--;
             const prevTs = startIdx > 0 ? exchanges[startIdx - 1].timestamp : undefined;
-            target.appendChild(_buildToolRunStripEl(group, { prevTimestamp: prevTs }));
+            target.appendChild(_buildToolRunStripEl(group, { prevTimestamp: prevTs, chatId: convRef?.sessionId }));
             const last = group[group.length - 1];
-            const assistantEl = _buildExchangeAssistantElement(last);
+            const assistantEl = _buildExchangeAssistantElement(last, convRef);
             if (assistantEl) {
                 target.appendChild(assistantEl);
                 if (last.assistant?.isComplete) finalizeAssistantElement(assistantEl, last.id, null, null, null, convRef);
@@ -2258,8 +2290,8 @@ function buildExchangeElement(exchange, convRef = null) {
     if (exchange.type === 'tool') {
         // A single tool exchange is a one-call strip; the turn's assistant text
         // rides after it as a sibling.
-        const stripEl = _buildToolRunStripEl([exchange]);
-        const assistantEl = _buildExchangeAssistantElement(exchange);
+        const stripEl = _buildToolRunStripEl([exchange], { chatId: convRef?.sessionId });
+        const assistantEl = _buildExchangeAssistantElement(exchange, convRef);
         if (!assistantEl) return stripEl;
         if (exchange.assistant?.isComplete) finalizeAssistantElement(assistantEl, exchange.id, null, null, null, convRef);
         const fragment = document.createDocumentFragment();
@@ -2321,6 +2353,7 @@ function buildExchangeElement(exchange, convRef = null) {
             const assistantTimestamp = assistantParsed.timestamp || new Date(tsMs).toISOString().slice(0,16).replace('T',' @ ');
         const assistantEl = createAssistantElement(exchange.id, assistantTimestamp, exchange.model);
         assistantEl.dataset.isStreaming = exchange.assistant.isStreaming ? 'true' : 'false';
+        if (convRef?.sessionId) assistantEl.dataset.chatId = convRef.sessionId;
 
         const tsLen = exchange.assistant.content.length - assistantParsed.cleanContent.length;
         if (tsLen > 0) {
@@ -5098,9 +5131,10 @@ function renderExchange(exchange, targetContainer = null) {
     if (exchange.type === 'tool') {
         // Legacy entry point (no live caller passes a tool exchange — live
         // tools go through _runnerToolStart); still renders the strip shape.
-        const stripEl = _buildToolRunStripEl([exchange]);
+        const legacyChatId = container?.dataset?.chatId || currentChatId;
+        const stripEl = _buildToolRunStripEl([exchange], { chatId: legacyChatId });
         if (container) _vsAppendMessage(container, stripEl);
-        const assistantEl = _buildExchangeAssistantElement(exchange);
+        const assistantEl = _buildExchangeAssistantElement(exchange, { sessionId: legacyChatId });
         if (assistantEl) {
             if (container) _vsAppendMessage(container, assistantEl);
             if (exchange.assistant?.isComplete) finalizeAssistantElement(assistantEl, exchange.id);
@@ -5175,6 +5209,7 @@ function renderExchange(exchange, targetContainer = null) {
             const assistantTimestamp = assistantParsed.timestamp || new Date(tsMs).toISOString().slice(0,16).replace('T',' @ ');
         
         const assistantEl = createAssistantElement(exchange.id, assistantTimestamp, exchange.model);
+        assistantEl.dataset.chatId = container?.dataset?.chatId || currentChatId;
         // For historical messages, we already have the clean content
         // Store expected length to prevent re-parsing issues
         const tsLen = exchange.assistant.content.length - assistantParsed.cleanContent.length;
@@ -5725,7 +5760,7 @@ function updateAssistantContent(el, content, reasoningContent = null) {
         if (!thinkingBlock) {
             // Create thinking block once - it doesn't exist yet
             thinkingBlock = document.createElement('div');
-            thinkingBlock.className = 'thinking-block collapsed';
+            thinkingBlock.className = _thinkingBlockClass(_thinkingChatId(el));
             thinkingBlock.id = thinkingId;
             thinkingBlock.innerHTML = `
                 <div class="thinking-header" onclick="toggleThinking('${thinkingId}')">
@@ -5863,6 +5898,8 @@ window.toggleThinking = function(id) {
         const isCollapsing = !el.classList.contains('collapsed');
         el.classList.toggle('collapsed');
         el.dataset.userToggled = 'true';  // Track that user manually toggled
+        // This click is the one event that defines the preference for the chat.
+        _thinkingOpenPref.set(_thinkingChatId(el), !isCollapsing);
 
         // When collapsing, scroll to bottom first so most recent thinking shows
         if (isCollapsing) {
