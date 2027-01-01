@@ -18,6 +18,7 @@ import { preview } from './preview.js';
 import { hostedApps } from './hosted-app.js';
 import { runnerClient } from './runner-client.js';
 import { changesUI } from './changes-ui.js';
+import { thinkingBlockClass, rememberThinkingOpen } from './thinking-pref.js';
 
 // Fire-and-forget client log to server nLogger — never throws
 function _logTool(message, meta = {}) {
@@ -215,19 +216,13 @@ const runnerViews = new Map(); // chatId -> { es, streaming: { exchangeId, el, c
 const _contextReports = new Map(); // chatId -> { history: [], retirements: {} }
 
 // ============================================
-// §Thinking-block open state — per conversation, in memory only.
-// Default collapsed. A block the USER toggled sets this chat's preference,
-// and every block rendered afterwards in that chat (bubble, tool-chain
-// step, stream, snapshot rebuild) starts from it. Nothing but the user
-// toggle writes here: streaming updates mutate an existing block in place
-// and never re-read it, so they cannot snap an open block shut.
+// §Thinking-block open state — per conversation, in memory only
+// (chat/js/thinking-pref.js holds the policy). A block the USER toggled sets
+// this chat's preference and every block rendered afterwards in that chat
+// starts from it. Nothing but the user toggle writes there: streaming updates
+// mutate an existing block in place and never re-read it, so they cannot snap
+// an open block shut.
 // ============================================
-const _thinkingOpenPref = new Map(); // chatId -> true (open) | false (collapsed)
-
-function _thinkingBlockClass(chatId) {
-    const id = chatId || currentChatId;
-    return _thinkingOpenPref.get(id) === true ? 'thinking-block' : 'thinking-block collapsed';
-}
 
 // The chat a thinking block belongs to: the block's or bubble's own stamp first
 // (history blocks are built before they are in the DOM), then its container.
@@ -1514,7 +1509,7 @@ let _toolRunThoughtsSeq = 0;
 function _toolRunThoughtsEl(reasoning, chatId) {
     const id = `thinking-step-${++_toolRunThoughtsSeq}`;
     const block = document.createElement('div');
-    block.className = _thinkingBlockClass(chatId) + ' tool-run-step-thoughts';
+    block.className = thinkingBlockClass(chatId || currentChatId) + ' tool-run-step-thoughts';
     block.id = id;
     if (chatId) block.dataset.chatId = chatId;
 
@@ -5760,7 +5755,7 @@ function updateAssistantContent(el, content, reasoningContent = null) {
         if (!thinkingBlock) {
             // Create thinking block once - it doesn't exist yet
             thinkingBlock = document.createElement('div');
-            thinkingBlock.className = _thinkingBlockClass(_thinkingChatId(el));
+            thinkingBlock.className = thinkingBlockClass(_thinkingChatId(el));
             thinkingBlock.id = thinkingId;
             thinkingBlock.innerHTML = `
                 <div class="thinking-header" onclick="toggleThinking('${thinkingId}')">
@@ -5899,7 +5894,7 @@ window.toggleThinking = function(id) {
         el.classList.toggle('collapsed');
         el.dataset.userToggled = 'true';  // Track that user manually toggled
         // This click is the one event that defines the preference for the chat.
-        _thinkingOpenPref.set(_thinkingChatId(el), !isCollapsing);
+        rememberThinkingOpen(_thinkingChatId(el), !isCollapsing);
 
         // When collapsing, scroll to bottom first so most recent thinking shows
         if (isCollapsing) {
